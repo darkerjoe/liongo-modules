@@ -12,6 +12,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
+	"slices"
 	"time"
 
 	"github.com/darkerjoe/liongo/core"
@@ -33,9 +35,6 @@ var (
 	ErrInvalidCredentials = errors.New("identity: invalid credentials")
 	ErrUnavailable        = errors.New("identity: unavailable")
 )
-
-// errNotImplemented marks public methods whose behavior belongs to T-003.
-var errNotImplemented = errors.New("identity: not implemented")
 
 // User is an identity record. It does not carry organizations, roles, tenants,
 // or business profile data.
@@ -108,9 +107,6 @@ type Authenticated struct {
 }
 
 // Service orchestrates identity authentication.
-//
-// The authentication methods are intentionally not implemented until T-003;
-// the public signatures are frozen by ADR-0006 and design/identity-api.md.
 type Service struct {
 	store    Store
 	resolver PrincipalResolver
@@ -138,20 +134,155 @@ func New(opts Options) (*Service, error) {
 
 // AuthenticatePassword authenticates a username or email and password.
 //
-// TODO(T-003): implement the password flow described in design/identity-api.md.
+// Unknown users, wrong passwords, locked accounts and disabled accounts all
+// return ErrInvalidCredentials so callers cannot enumerate accounts. Passwords
+// and stored password hashes are never logged.
 func (s *Service) AuthenticatePassword(ctx context.Context, identifier, password string) (Authenticated, error) {
-	return Authenticated{}, fmt.Errorf("%w: AuthenticatePassword (T-003)", errNotImplemented)
+	if err := ctx.Err(); err != nil {
+		return Authenticated{}, err
+	}
+	if identifier == "" || password == "" {
+		s.authFailed(AuthPassword)
+		return Authenticated{}, ErrInvalidCredentials
+	}
+
+	user, err := s.findUser(ctx, identifier)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			s.authFailed(AuthPassword)
+			return Authenticated{}, ErrInvalidCredentials
+		}
+		return Authenticated{}, err
+	}
+	if user.ID == "" {
+		return Authenticated{}, fmt.Errorf("%w: store returned a user without an ID", ErrUnavailable)
+	}
+	if user.PasswordHash == "" {
+		s.authFailed(AuthPassword)
+		return Authenticated{}, ErrInvalidCredentials
+	}
+
+	matched, err := VerifyPassword(user.PasswordHash, password)
+	if err != nil {
+		return Authenticated{}, fmt.Errorf("%w: stored password hash is invalid: %w", ErrUnavailable, err)
+	}
+	if err := ctx.Err(); err != nil {
+		return Authenticated{}, err
+	}
+	if !matched || user.Status != UserActive {
+		s.authFailed(AuthPassword)
+		return Authenticated{}, ErrInvalidCredentials
+	}
+
+	identity := Identity{
+		SubjectID: user.ID,
+		UserID:    user.ID,
+		Username:  user.Username,
+		Email:     user.Email,
+		Method:    AuthPassword,
+	}
+	principal, err := s.ResolvePrincipal(ctx, identity)
+	if err != nil {
+		return Authenticated{}, err
+	}
+	s.authSucceeded(AuthPassword)
+	return Authenticated{Identity: identity, Principal: principal}, nil
 }
 
 // AuthenticateOAuth verifies a bearer token through core.OAuth and resolves the
-// resulting identity.
-//
-// TODO(T-003): implement the OAuth flow described in design/identity-api.md.
+// resulting identity. The bearer token is passed to the verifier and is never
+// logged.
 func (s *Service) AuthenticateOAuth(ctx context.Context, verifier core.OAuth, request core.OAuthRequest) (Authenticated, error) {
-	return Authenticated{}, fmt.Errorf("%w: AuthenticateOAuth (T-003)", errNotImplemented)
+	if err := ctx.Err(); err != nil {
+		return Authenticated{}, err
+	}
+	if verifier == nil {
+		return Authenticated{}, fmt.Errorf("%w: OAuth verifier is required", ErrInvalidInput)
+	}
+
+	verified, err := verifier.Verify(ctx, request)
+	if err != nil {
+		s.authFailed(AuthOAuth)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return Authenticated{}, ctxErr
+		}
+		switch {
+		case errors.Is(err, core.ErrOAuthTokenInvalid), errors.Is(err, core.ErrOAuthScopeMissing):
+			return Authenticated{}, fmt.Errorf("%w: %w", ErrInvalidCredentials, err)
+		case errors.Is(err, core.ErrOAuthUnavailable):
+			return Authenticated{}, fmt.Errorf("%w: %w", ErrUnavailable, err)
+		default:
+			return Authenticated{}, fmt.Errorf("%w: oauth verify: %w", ErrUnavailable, err)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return Authenticated{}, err
+	}
+	if verified.Subject == "" {
+		s.authFailed(AuthOAuth)
+		return Authenticated{}, fmt.Errorf("%w: oauth subject is empty", ErrInvalidCredentials)
+	}
+
+	identity := Identity{
+		SubjectID: verified.Subject,
+		Method:    AuthOAuth,
+		Issuer:    verified.Issuer,
+		Scopes:    slices.Clone(verified.Scopes),
+		Claims:    maps.Clone(verified.Claims),
+	}
+	principal, err := s.ResolvePrincipal(ctx, identity)
+	if err != nil {
+		return Authenticated{}, err
+	}
+	s.authSucceeded(AuthOAuth)
+	return Authenticated{Identity: identity, Principal: principal}, nil
 }
 
-// ResolvePrincipal delegates to the configured PrincipalResolver.
+// ResolvePrincipal delegates to the configured PrincipalResolver and rejects a
+// principal without a subject.
 func (s *Service) ResolvePrincipal(ctx context.Context, identity Identity) (core.Principal, error) {
-	return s.resolver.Resolve(ctx, identity)
+	if err := ctx.Err(); err != nil {
+		return core.Principal{}, err
+	}
+	principal, err := s.resolver.Resolve(ctx, identity)
+	if err != nil {
+		return core.Principal{}, fmt.Errorf("identity: resolve principal: %w", err)
+	}
+	if principal.SubjectID == "" {
+		return core.Principal{}, fmt.Errorf("%w: resolver returned an empty principal subject", ErrUnavailable)
+	}
+	return principal, nil
+}
+
+func (s *Service) findUser(ctx context.Context, identifier string) (User, error) {
+	user, err := s.store.FindUserByUsername(ctx, identifier)
+	if err == nil {
+		return user, nil
+	}
+	if !errors.Is(err, ErrNotFound) {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return User{}, ctxErr
+		}
+		return User{}, fmt.Errorf("%w: find user by username: %w", ErrUnavailable, err)
+	}
+
+	user, err = s.store.FindUserByEmail(ctx, identifier)
+	if err == nil {
+		return user, nil
+	}
+	if errors.Is(err, ErrNotFound) {
+		return User{}, ErrNotFound
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return User{}, ctxErr
+	}
+	return User{}, fmt.Errorf("%w: find user by email: %w", ErrUnavailable, err)
+}
+
+func (s *Service) authSucceeded(method AuthMethod) {
+	s.logger.Debug("identity: authentication succeeded", "method", string(method))
+}
+
+func (s *Service) authFailed(method AuthMethod) {
+	s.logger.Debug("identity: authentication failed", "method", string(method))
 }
