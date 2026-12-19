@@ -1,0 +1,25 @@
+# Local workspace files (ADR-0005 / ADR-0008)
+go.work
+go.work.sum
+
+# Build outputs
+*.exe
+*.test
+*.out
+coverage.out
+coverage
+
+# Logs and local caches
+*.log
+.cache/
+
+# IDE / editors
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Operating systems
+Thumbs.db
+Desktop.ini
+.DS_Store
