@@ -9,18 +9,17 @@ import (
 	"path/filepath"
 	"sync"
 	"sync/atomic"
-
-	"github.com/chromedp/chromedp"
 )
 
 // ManagerOptions configures a Manager.
 type ManagerOptions struct {
-	ExecutablePath string       // empty: locate Chrome/Chromium automatically
-	UserDataRoot   string       // empty: Manager creates a temporary root and removes it on Close
-	Headless       bool         // true: headless browser; false: visible window
-	NoSandbox      bool         // default false; no-sandbox must be enabled explicitly
-	MaxWorkers     int          // <= 0: implementation default (1)
-	Logger         *slog.Logger // optional; nil discards logs
+	ExecutablePath      string       // empty: locate a system Chrome/Chromium; non-empty: use this executable
+	AutoDownloadBrowser bool         // true: allow Rod to download a pinned Chromium when no executable is found
+	UserDataRoot        string       // empty: Manager creates a temporary root and removes it on Close
+	Headless            bool         // true: headless browser; false: visible window
+	NoSandbox           bool         // default false; no-sandbox must be enabled explicitly
+	MaxWorkers          int          // <= 0: implementation default (1)
+	Logger              *slog.Logger // optional; nil discards logs
 }
 
 // Manager limits concurrent browser workers and owns their lifecycle.
@@ -29,12 +28,12 @@ type ManagerOptions struct {
 // and Release closes that Worker and all of its Contexts before freeing the
 // concurrency slot.
 type Manager struct {
-	opts       ManagerOptions
-	logger     *slog.Logger
-	maxWorkers int
-	rootDir    string
-	ownsRoot   bool
-	allocOpts  []chromedp.ExecAllocatorOption
+	opts           ManagerOptions
+	logger         *slog.Logger
+	maxWorkers     int
+	rootDir        string
+	ownsRoot       bool
+	executablePath string
 
 	sem       chan struct{}
 	closeCh   chan struct{}
@@ -86,41 +85,34 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 		}
 	}
 
-	if opts.ExecutablePath != "" {
-		info, err := os.Stat(opts.ExecutablePath)
+	executablePath := opts.ExecutablePath
+	if executablePath == "" {
+		executablePath = os.Getenv("LIONGO_BROWSER_PATH")
+	}
+	if executablePath != "" {
+		info, err := os.Stat(executablePath)
 		if err != nil {
 			cleanup()
 			return nil, fmt.Errorf("browser: executable path: %w", err)
 		}
 		if info.IsDir() {
 			cleanup()
-			return nil, fmt.Errorf("browser: executable path %q is a directory", opts.ExecutablePath)
+			return nil, fmt.Errorf("browser: executable path %q is a directory", executablePath)
 		}
 	}
-
-	allocOpts := make([]chromedp.ExecAllocatorOption, 0, len(chromedp.DefaultExecAllocatorOptions)+4)
-	allocOpts = append(allocOpts, chromedp.DefaultExecAllocatorOptions[:]...)
-	if !opts.Headless {
-		allocOpts = append(allocOpts, chromedp.VisibleWindow)
-	}
-	if opts.ExecutablePath != "" {
-		allocOpts = append(allocOpts, chromedp.ExecPath(opts.ExecutablePath))
-	}
-	if opts.NoSandbox {
-		allocOpts = append(allocOpts, chromedp.NoSandbox)
-	}
+	opts.ExecutablePath = executablePath
 
 	return &Manager{
-		opts:       opts,
-		logger:     logger,
-		maxWorkers: maxWorkers,
-		rootDir:    rootDir,
-		ownsRoot:   ownsRoot,
-		allocOpts:  allocOpts,
-		sem:        make(chan struct{}, maxWorkers),
-		closeCh:    make(chan struct{}),
-		workers:    make(map[*Worker]struct{}),
-		profiles:   make(map[string]struct{}),
+		opts:           opts,
+		logger:         logger,
+		maxWorkers:     maxWorkers,
+		rootDir:        rootDir,
+		ownsRoot:       ownsRoot,
+		executablePath: executablePath,
+		sem:            make(chan struct{}, maxWorkers),
+		closeCh:        make(chan struct{}),
+		workers:        make(map[*Worker]struct{}),
+		profiles:       make(map[string]struct{}),
 	}, nil
 }
 

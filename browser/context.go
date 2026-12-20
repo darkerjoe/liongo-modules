@@ -4,13 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
-	"github.com/chromedp/cdproto/target"
-	"github.com/chromedp/chromedp"
+	"github.com/go-rod/rod"
+	"github.com/go-rod/rod/lib/launcher"
+	"github.com/go-rod/rod/lib/proto"
 )
 
 // ContextOptions configures a browsing context.
@@ -27,15 +30,12 @@ type Context struct {
 	manager *Manager
 	logger  *slog.Logger
 
-	allocCancel context.CancelFunc
-	browserCtx  context.Context
+	browser  *rod.Browser
+	launcher *launcher.Launcher
 
 	profileDir  string
 	profileName string
 	ephemeral   bool
-
-	firstTargetID target.ID
-	firstPageUsed bool
 
 	mu     sync.Mutex
 	pages  map[*Page]struct{}
@@ -44,6 +44,10 @@ type Context struct {
 	closeOnce sync.Once
 	closeErr  error
 }
+
+type rodDiscardLogger struct{}
+
+func (rodDiscardLogger) Println(...any) {}
 
 func (w *Worker) startContext(ctx context.Context, opts ContextOptions) (*Context, error) {
 	manager := w.manager
@@ -81,41 +85,60 @@ func (w *Worker) startContext(ctx context.Context, opts ContextOptions) (*Contex
 		}
 	}
 
-	allocOpts := append([]chromedp.ExecAllocatorOption(nil), manager.allocOpts...)
-	allocOpts = append(allocOpts, chromedp.UserDataDir(profileDir))
-	allocCtx, allocCancel := chromedp.NewExecAllocator(context.Background(), allocOpts...)
-	browserCtx, browserCancel := chromedp.NewContext(allocCtx)
-	if err := runStartup(ctx, browserCtx); err != nil {
-		browserCancel()
-		allocCancel()
+	browser, l, err := startBrowser(ctx, manager, profileDir)
+	if err != nil {
 		cleanup()
-		return nil, fmt.Errorf("browser: start browser: %w", err)
-	}
-
-	info := chromedp.FromContext(browserCtx)
-	if info == nil || info.Target == nil {
-		browserCancel()
-		allocCancel()
-		cleanup()
-		return nil, errors.New("browser: browser started without an initial target")
+		return nil, err
 	}
 
 	return &Context{
-		worker:        w,
-		manager:       manager,
-		logger:        w.logger,
-		allocCancel:   allocCancel,
-		browserCtx:    browserCtx,
-		profileDir:    profileDir,
-		profileName:   profileName,
-		ephemeral:     ephemeral,
-		firstTargetID: info.Target.TargetID,
-		pages:         make(map[*Page]struct{}),
+		worker:      w,
+		manager:     manager,
+		logger:      w.logger,
+		browser:     browser,
+		launcher:    l,
+		profileDir:  profileDir,
+		profileName: profileName,
+		ephemeral:   ephemeral,
+		pages:       make(map[*Page]struct{}),
 	}, nil
 }
 
-// NewPage opens a page in this context. The first page reuses the browser's
-// initial target; later pages open new tabs in the same browser process.
+func startBrowser(ctx context.Context, manager *Manager, profileDir string) (*rod.Browser, *launcher.Launcher, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	l := launcher.New().
+		UserDataDir(profileDir).
+		Headless(manager.opts.Headless).
+		NoSandbox(manager.opts.NoSandbox).
+		Logger(io.Discard)
+
+	switch {
+	case manager.executablePath != "":
+		l.Bin(manager.executablePath)
+	case !manager.opts.AutoDownloadBrowser:
+		path, ok := launcher.LookPath()
+		if !ok {
+			return nil, nil, errors.New("browser: Chrome/Chromium not found; set ExecutablePath or LIONGO_BROWSER_PATH, or enable AutoDownloadBrowser")
+		}
+		l.Bin(path)
+	}
+
+	url, err := l.Context(ctx).Launch()
+	if err != nil {
+		l.Kill()
+		return nil, nil, fmt.Errorf("browser: start browser: %w", err)
+	}
+	browser := rod.New().ControlURL(url).NoDefaultDevice().Logger(rodDiscardLogger{})
+	if err := browser.Connect(); err != nil {
+		l.Kill()
+		return nil, nil, fmt.Errorf("browser: connect browser: %w", err)
+	}
+	return browser, l, nil
+}
+
+// NewPage opens a page in this context.
 func (c *Context) NewPage(ctx context.Context) (*Page, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -129,32 +152,22 @@ func (c *Context) NewPage(ctx context.Context) (*Page, error) {
 		c.mu.Unlock()
 		return nil, ErrClosed
 	}
-	if !c.firstPageUsed {
-		c.firstPageUsed = true
-		page := &Page{
-			ctx:      c.browserCtx,
-			targetID: c.firstTargetID,
-			owner:    c,
-			first:    true,
-		}
-		c.pages[page] = struct{}{}
-		c.mu.Unlock()
-		return page, nil
-	}
 	c.mu.Unlock()
 
-	pageCtx, pageCancel := chromedp.NewContext(c.browserCtx, chromedp.WithNewWindow(false))
-	if err := runStartup(ctx, pageCtx); err != nil {
-		pageCancel()
+	rodPage, err := c.browser.Context(ctx).Page(proto.TargetCreateTarget{})
+	if err != nil {
 		return nil, fmt.Errorf("browser: create page: %w", err)
 	}
-	page := &Page{ctx: pageCtx, owner: c}
+	page := &Page{page: rodPage, owner: c}
 
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
-		_ = page.Close()
+		_ = rodPage.Close()
 		return nil, ErrClosed
+	}
+	if c.pages == nil {
+		c.pages = make(map[*Page]struct{})
 	}
 	c.pages[page] = struct{}{}
 	c.mu.Unlock()
@@ -174,17 +187,13 @@ func (c *Context) Close() error {
 		c.pages = nil
 		c.mu.Unlock()
 
-		// Closing the browser process disposes all of its tabs. Mark pages
-		// closed locally first so their Close remains idempotent and does not
-		// race with (or outlive) the browser process.
 		for _, page := range pages {
 			page.markClosed()
 		}
 		var errs []error
-		if err := closeChromeContext(c.browserCtx); err != nil {
+		if err := c.closeBrowser(); err != nil {
 			errs = append(errs, err)
 		}
-		c.allocCancel()
 		if c.ephemeral {
 			if err := os.RemoveAll(c.profileDir); err != nil {
 				errs = append(errs, fmt.Errorf("browser: remove temporary profile: %w", err))
@@ -202,10 +211,48 @@ func (c *Context) Close() error {
 	return c.closeErr
 }
 
+func (c *Context) closeBrowser() error {
+	if c.browser == nil {
+		return nil
+	}
+	closeCtx, cancel := context.WithTimeout(context.Background(), closeBrowserTimeout)
+	defer cancel()
+
+	err := c.browser.Context(closeCtx).Close()
+	if c.launcher != nil {
+		// Cleanup waits for the browser process and removes its user data dir.
+		// For persistent profiles, clear the flag first so Cleanup only waits.
+		if !c.ephemeral {
+			c.launcher.UserDataDir("")
+		}
+		done := make(chan struct{})
+		go func() {
+			c.launcher.Cleanup()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(closeBrowserTimeout):
+			c.launcher.Kill()
+			<-done
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("browser: close browser: %w", err)
+	}
+	return nil
+}
+
 func (c *Context) removePage(page *Page) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.pages != nil {
 		delete(c.pages, page)
 	}
+}
+
+func (c *Context) isClosed() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.closed
 }

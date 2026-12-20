@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -448,6 +449,161 @@ func TestReferenceWorkflowRejectsNonHTTPURL(t *testing.T) {
 	}
 	if result.Status != workflow.StatusFailed || !strings.Contains(result.Error, "http or https") {
 		t.Fatalf("result = %+v, want failed with http/https error", result)
+	}
+}
+
+func TestRunnerReusesPersistentContext(t *testing.T) {
+	chrome := testChromePath(t)
+	manager, err := NewManager(ManagerOptions{
+		ExecutablePath: chrome,
+		UserDataRoot:   t.TempDir(),
+		Headless:       true,
+		MaxWorkers:     1,
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := manager.Close(); err != nil {
+			t.Errorf("Manager.Close: %v", err)
+		}
+	})
+
+	server := newSmokeServer(t)
+	wf := stubWorkflow{
+		name: "test.persistent",
+		run: func(ctx context.Context, env workflow.Environment, _ json.RawMessage) (workflow.Result, error) {
+			page, err := env.Browser().NewPage(ctx)
+			if err != nil {
+				return workflow.Result{Status: workflow.StatusFailed, Error: err.Error()}, nil
+			}
+			if err := page.Navigate(ctx, server.URL+"/"); err != nil {
+				return workflow.Result{Status: workflow.StatusFailed, Error: err.Error()}, nil
+			}
+			return workflow.Result{Status: workflow.StatusSucceeded}, nil
+		},
+	}
+	registry := workflow.NewRegistry()
+	if err := registry.Register(wf); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	runner, err := NewRunner(RunnerOptions{Manager: manager, Registry: registry})
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := runner.Close(); err != nil {
+			t.Errorf("Runner.Close: %v", err)
+		}
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	var first *Context
+	for i := 0; i < 2; i++ {
+		result, err := runner.Run(ctx, wf.name, json.RawMessage(`{}`), RunOptions{Profile: "persistent"})
+		if err != nil {
+			t.Fatalf("Run %d: %v", i+1, err)
+		}
+		if result.Status != workflow.StatusSucceeded {
+			t.Fatalf("Run %d status = %q, error = %q", i+1, result.Status, result.Error)
+		}
+		runner.sessionMu.Lock()
+		current := runner.contexts["persistent"]
+		runner.sessionMu.Unlock()
+		if current == nil {
+			t.Fatal("persistent context was not cached")
+		}
+		if i == 0 {
+			first = current
+		} else if current != first {
+			t.Fatal("second Run did not reuse the persistent context")
+		}
+	}
+
+	runner.sessionMu.Lock()
+	contexts := len(runner.contexts)
+	runner.sessionMu.Unlock()
+	if contexts != 1 {
+		t.Fatalf("cached contexts = %d, want 1", contexts)
+	}
+}
+
+func TestRunnerConcurrentPersistentRuns(t *testing.T) {
+	chrome := testChromePath(t)
+	manager, err := NewManager(ManagerOptions{
+		ExecutablePath: chrome,
+		UserDataRoot:   t.TempDir(),
+		Headless:       true,
+		MaxWorkers:     1,
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := manager.Close(); err != nil {
+			t.Errorf("Manager.Close: %v", err)
+		}
+	})
+
+	server := newSmokeServer(t)
+	wf := stubWorkflow{
+		name: "test.concurrent",
+		run: func(ctx context.Context, env workflow.Environment, _ json.RawMessage) (workflow.Result, error) {
+			page, err := env.Browser().NewPage(ctx)
+			if err != nil {
+				return workflow.Result{Status: workflow.StatusFailed, Error: err.Error()}, nil
+			}
+			if err := page.Navigate(ctx, server.URL+"/"); err != nil {
+				return workflow.Result{Status: workflow.StatusFailed, Error: err.Error()}, nil
+			}
+			return workflow.Result{Status: workflow.StatusSucceeded}, nil
+		},
+	}
+	registry := workflow.NewRegistry()
+	if err := registry.Register(wf); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	runner, err := NewRunner(RunnerOptions{Manager: manager, Registry: registry})
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := runner.Close(); err != nil {
+			t.Errorf("Runner.Close: %v", err)
+		}
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	const runs = 4
+	errs := make(chan error, runs)
+	var wg sync.WaitGroup
+	for i := 0; i < runs; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			result, err := runner.Run(ctx, wf.name, json.RawMessage(`{}`), RunOptions{Profile: "concurrent"})
+			if err != nil {
+				errs <- err
+				return
+			}
+			if result.Status != workflow.StatusSucceeded {
+				errs <- errors.New(result.Error)
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent Run: %v", err)
+	}
+
+	runner.sessionMu.Lock()
+	contexts := len(runner.contexts)
+	runner.sessionMu.Unlock()
+	if contexts != 1 {
+		t.Fatalf("cached contexts = %d, want 1", contexts)
 	}
 }
 

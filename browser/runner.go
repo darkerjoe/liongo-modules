@@ -24,10 +24,10 @@ type RunnerOptions struct {
 
 // Runner executes registered workflows.
 //
-// A Run acquires one Worker from the Manager, validates input against the
-// workflow's InputSchema, and lazily starts a browser Context only if the
-// workflow asks for browser capability. The Worker and Context are closed when
-// the Run returns.
+// A Run validates input against the workflow's InputSchema and lazily starts a
+// browser only if the workflow asks for browser capability. Persistent Profiles
+// reuse one Worker and Context across Runs; ephemeral Profiles create and close
+// a Context per Run. Pages are always closed at the end of a Run.
 type Runner struct {
 	manager  *Manager
 	registry *workflow.Registry
@@ -36,6 +36,11 @@ type Runner struct {
 
 	schemasMu sync.Mutex
 	schemas   map[string]*jsonschema.Schema
+
+	sessionMu sync.Mutex
+	worker    *Worker
+	contexts  map[string]*Context
+	closed    bool
 }
 
 // RunOptions configures one Run.
@@ -64,7 +69,35 @@ func NewRunner(opts RunnerOptions) (*Runner, error) {
 		logger:   logger,
 		human:    opts.Human,
 		schemas:  make(map[string]*jsonschema.Schema),
+		contexts: make(map[string]*Context),
 	}, nil
+}
+
+// Close releases cached persistent contexts and the Runner's Worker. It is
+// idempotent. Manager.Close also closes the Worker and its Contexts.
+func (r *Runner) Close() error {
+	r.sessionMu.Lock()
+	if r.closed {
+		r.sessionMu.Unlock()
+		return nil
+	}
+	r.closed = true
+	contexts := r.contexts
+	r.contexts = nil
+	worker := r.worker
+	r.worker = nil
+	r.sessionMu.Unlock()
+
+	var errs []error
+	for _, c := range contexts {
+		if err := c.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if worker != nil {
+		r.manager.Release(worker)
+	}
+	return errors.Join(errs...)
 }
 
 // Run executes the named workflow with input.
@@ -95,16 +128,14 @@ func (r *Runner) Run(ctx context.Context, name string, input json.RawMessage, op
 		return workflow.Result{}, fmt.Errorf("browser: workflow %q input: %w", name, err)
 	}
 
-	worker, err := r.manager.Acquire(ctx)
-	if err != nil {
-		if ctx.Err() != nil {
-			return workflow.Result{Status: workflow.StatusCancelled}, nil
-		}
-		return workflow.Result{}, fmt.Errorf("browser: acquire worker for workflow %q: %w", name, err)
+	r.sessionMu.Lock()
+	closed := r.closed
+	r.sessionMu.Unlock()
+	if closed {
+		return workflow.Result{}, ErrClosed
 	}
-	defer r.manager.Release(worker)
 
-	state := &runState{worker: worker, profile: opts.Profile}
+	state := &runState{runner: r, profile: opts.Profile, pages: make([]*Page, 0)}
 	defer func() {
 		if err := state.close(); err != nil {
 			r.logger.Debug("browser: workflow browser cleanup failed", "workflow", name)
@@ -220,13 +251,55 @@ func validateWorkflowResult(result workflow.Result) error {
 	return nil
 }
 
+// acquireContext returns the Context for one Run. Persistent Profiles share a
+// cached Context; ephemeral Profiles get a private Context that the Run closes.
+func (r *Runner) acquireContext(ctx context.Context, profile string) (*Context, bool, error) {
+	r.sessionMu.Lock()
+	if r.closed {
+		r.sessionMu.Unlock()
+		return nil, false, ErrClosed
+	}
+	if profile != "" {
+		if c := r.contexts[profile]; c != nil {
+			if !c.isClosed() {
+				r.sessionMu.Unlock()
+				return c, false, nil
+			}
+			delete(r.contexts, profile)
+		}
+	}
+	if r.worker == nil {
+		worker, err := r.manager.Acquire(ctx)
+		if err != nil {
+			r.sessionMu.Unlock()
+			return nil, false, err
+		}
+		r.worker = worker
+	}
+	worker := r.worker
+	// Creating a persistent Context is serialized so concurrent Runs for the
+	// same Profile cannot launch two browsers with the same user data dir.
+	c, err := worker.NewContext(ctx, ContextOptions{Profile: profile})
+	if err != nil {
+		r.sessionMu.Unlock()
+		return nil, false, err
+	}
+	if profile != "" {
+		r.contexts[profile] = c
+	}
+	r.sessionMu.Unlock()
+	return c, profile == "", nil
+}
+
 type runState struct {
-	worker  *Worker
+	runner  *Runner
 	profile string
 
-	mu      sync.Mutex
-	context *Context
-	closed  bool
+	mu           sync.Mutex
+	context      *Context
+	localContext bool
+	pages        []*Page
+	closed       bool
 }
 
 func (s *runState) newPage(ctx context.Context) (workflow.Page, error) {
@@ -236,16 +309,18 @@ func (s *runState) newPage(ctx context.Context) (workflow.Page, error) {
 		return nil, ErrClosed
 	}
 	if s.context == nil {
-		c, err := s.worker.NewContext(ctx, ContextOptions{Profile: s.profile})
+		c, local, err := s.runner.acquireContext(ctx, s.profile)
 		if err != nil {
 			return nil, err
 		}
 		s.context = c
+		s.localContext = local
 	}
 	page, err := s.context.NewPage(ctx)
 	if err != nil {
 		return nil, err
 	}
+	s.pages = append(s.pages, page)
 	return page, nil
 }
 
@@ -256,13 +331,26 @@ func (s *runState) close() error {
 		return nil
 	}
 	s.closed = true
+	pages := s.pages
+	s.pages = nil
 	c := s.context
 	s.context = nil
+	local := s.localContext
+	s.localContext = false
 	s.mu.Unlock()
-	if c != nil {
-		return c.Close()
+
+	var errs []error
+	for _, page := range pages {
+		if err := page.Close(); err != nil && !errors.Is(err, ErrClosed) {
+			errs = append(errs, err)
+		}
 	}
-	return nil
+	if local && c != nil {
+		if err := c.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 type runEnvironment struct {

@@ -12,18 +12,19 @@ browser    通用浏览器运行时与 Workflow SPI
 ```text
 identity   密码/OAuth 最小认证、HashPassword/VerifyPassword、内存 Store 与 PrincipalResolver 测试
            v0.1.1：未知用户/无密码哈希账号执行等成本虚拟 PBKDF2，缓解时间侧信道
-browser    基于 chromedp v0.24.8 的 Manager/Worker/Context/Page 运行时与冒烟测试
+browser    基于 Rod v0.116.2 的 Manager/Worker/Context/Page 运行时与冒烟测试
            v0.1.1：x/text 依赖升级；参考 Workflow 仅允许 http/https
            v0.1.2：Runner Profile 早校验；Upload 拒绝目录
+           v0.2.0：Rod 驱动；持久 Profile 跨 Run 复用；AutoDownloadBrowser；Runner.Close
 browser/workflow   Workflow SPI 类型与 Registry；Runner 与 Schema 校验
 browser/reference  参考 Workflow（reference.page-info）
 ```
 
 identity 密码哈希使用标准库 PBKDF2-HMAC-SHA256（600,000 次迭代、16 字节随机盐、32 字节密钥），编码格式与迁移策略见生态文档 ADR-0009。
 
-browser 运行时每个 Context 拥有独立 Chrome 进程与 user data dir；`Profile` 非空时使用持久目录，空时为临时目录。`Headless=false` 为可见窗口，`true` 为 headless；`NoSandbox` 默认关闭。详见生态文档 ADR-0011 与 `design/browser-api.md`。
+browser 运行时每个 Context 拥有独立 Chrome 进程与 user data dir；`Profile` 非空时使用持久目录，空时为临时目录。`Headless=false` 为可见窗口，`true` 为 headless；`NoSandbox` 默认关闭；支持 `ExecutablePath`、`LIONGO_BROWSER_PATH`、系统浏览器查找和显式 `AutoDownloadBrowser`。详见生态文档 ADR-0011、ADR-0015 与 `design/browser-api.md`。
 
-Runner 使用 `browser.Runner`，按 Run 获取 Worker、按需懒启动浏览器 Context，并用 JSON Schema 校验 Workflow 输入；参考 Workflow 位于 `browser/reference`（`reference.page-info`）。详见生态文档 ADR-0012 与 `design/workflow-spi.md`。
+Runner 使用 `browser.Runner`，按需准备 Worker/Context，并用 JSON Schema 校验 Workflow 输入；持久 Profile 的 Context 跨 Run 复用，每 Run 创建并关闭 Page；Runner.Close 释放缓存。参考 Workflow 位于 `browser/reference`（`reference.page-info`）。详见生态文档 ADR-0012、ADR-0015 与 `design/workflow-spi.md`。
 
 ## 设计与约束
 
@@ -44,7 +45,7 @@ design/workflow-spi.md   Workflow SPI v0
 模块只直接依赖框架公开子包 core/mcp，不依赖根门面与 internal
 显式装配，不做 init 自动注册
 Workflow SPI 只依赖标准库
-不做运行时 plugin、自动下载或 Workflow 市场
+不做运行时 plugin、Workflow 自动下载或 Workflow 市场；浏览器下载必须显式开启 AutoDownloadBrowser
 不记录密码、token、cookie、二维码内容
 ```
 
@@ -71,7 +72,7 @@ go build ./...
 go test ./...
 ```
 
-browser 的冒烟测试需要 Chrome/Chromium；找不到浏览器时测试会跳过，可用 `LIONGO_BROWSER_PATH` 指定可执行文件。
+browser 的冒烟测试需要 Chrome/Chromium/Edge；找不到浏览器时测试会跳过，可用 `LIONGO_BROWSER_PATH` 指定可执行文件。该变量也是运行时优先于系统自动查找的路径。
 
 ## CI 与发布
 
@@ -91,6 +92,7 @@ identity/v0.1.1  认证时间侧信道缓解（未知用户执行等成本虚拟
 browser/v0.1.0
 browser/v0.1.1  安全补丁：x/text 依赖升级、参考 Workflow 仅允许 http/https
 browser/v0.1.2  代码复审修复：Runner Profile 早校验、Upload 拒绝目录
+browser/v0.2.0  Rod 驱动、持久 Profile 会话复用、AutoDownloadBrowser、Runner.Close
 ```
 
 ## 目录

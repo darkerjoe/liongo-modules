@@ -10,34 +10,42 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/chromedp/cdproto/target"
-	"github.com/chromedp/chromedp"
+	"github.com/go-rod/rod"
+	"github.com/go-rod/rod/lib/proto"
 )
 
 // Page is a browser page/tab. It implements the Workflow SPI page port.
 type Page struct {
-	ctx      context.Context
-	targetID target.ID
-	owner    *Context
-	first    bool
+	page  *rod.Page
+	owner *Context
 
 	closed    atomic.Bool
 	closeOnce sync.Once
 	closeErr  error
 }
 
-// Navigate navigates to url and waits for completion.
+func operationContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, ok := ctx.Deadline(); ok {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, defaultPageTimeout)
+}
+
+// Navigate navigates to url and waits for the page load event.
 func (p *Page) Navigate(ctx context.Context, url string) error {
 	if strings.TrimSpace(url) == "" {
 		return fmt.Errorf("%w: url is required", ErrInvalidInput)
 	}
-	pageCtx, done, err := p.begin(ctx)
-	if err != nil {
-		return err
+	pageCtx, cancel := operationContext(ctx)
+	defer cancel()
+	err := p.page.Context(pageCtx).Navigate(url)
+	if err == nil {
+		err = p.page.Context(pageCtx).WaitLoad()
 	}
-	defer done()
-	err = chromedp.Do(pageCtx, chromedp.Navigate(url))
-	return p.operationError(ctx, err)
+	return p.operationError(pageCtx, err)
 }
 
 // URL returns the current page URL.
@@ -45,13 +53,11 @@ func (p *Page) URL() string {
 	if p.closed.Load() {
 		return ""
 	}
-	ctx, cancel := context.WithTimeout(p.ctx, closeBrowserTimeout)
-	defer cancel()
-	url, err := chromedp.Run(ctx, chromedp.Location())
+	info, err := p.page.Timeout(closeBrowserTimeout).Info()
 	if err != nil {
 		return ""
 	}
-	return url
+	return info.URL
 }
 
 // Eval evaluates expression and returns a JSON-serializable result.
@@ -72,17 +78,27 @@ func (p *Page) Eval(ctx context.Context, expression string, args ...any) (any, e
 		}
 		expr = "(function(){return (" + expression + ");}).apply(null,[" + strings.Join(encoded, ",") + "])"
 	}
-
-	pageCtx, done, err := p.begin(ctx)
+	pageCtx, cancel := operationContext(ctx)
+	defer cancel()
+	result, err := (&proto.RuntimeEvaluate{
+		Expression:    expr,
+		ReturnByValue: true,
+		AwaitPromise:  true,
+	}).Call(p.page.Context(pageCtx))
 	if err != nil {
-		return nil, err
+		return nil, p.operationError(pageCtx, err)
 	}
-	defer done()
-	result, err := chromedp.Run(pageCtx, chromedp.Evaluate[any](expr))
-	if err != nil {
-		return nil, p.operationError(ctx, err)
+	if result.ExceptionDetails != nil {
+		message := result.ExceptionDetails.Text
+		if ex := result.ExceptionDetails.Exception; ex != nil && ex.Description != "" {
+			message = ex.Description
+		}
+		return nil, fmt.Errorf("browser: eval js error: %s", message)
 	}
-	return result, nil
+	if result.Result == nil {
+		return nil, nil
+	}
+	return result.Result.Value.Val(), nil
 }
 
 // WaitVisible waits until selector matches a visible element. A non-positive
@@ -94,15 +110,16 @@ func (p *Page) WaitVisible(ctx context.Context, selector string, timeout time.Du
 	if timeout <= 0 {
 		timeout = defaultPageTimeout
 	}
-	pageCtx, done, err := p.begin(ctx)
-	if err != nil {
-		return err
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	defer done()
-	waitCtx, cancel := context.WithTimeout(pageCtx, timeout)
+	pageCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	err = chromedp.Do(waitCtx, chromedp.WaitVisible(chromedp.CSS(selector)))
-	return p.operationError(ctx, err)
+	el, err := p.page.Context(pageCtx).Element(selector)
+	if err == nil {
+		err = el.WaitVisible()
+	}
+	return p.operationError(pageCtx, err)
 }
 
 // Click clicks the element matched by selector.
@@ -110,13 +127,13 @@ func (p *Page) Click(ctx context.Context, selector string) error {
 	if err := requireSelector(selector); err != nil {
 		return err
 	}
-	pageCtx, done, err := p.begin(ctx)
-	if err != nil {
-		return err
+	pageCtx, cancel := operationContext(ctx)
+	defer cancel()
+	el, err := p.page.Context(pageCtx).Element(selector)
+	if err == nil {
+		err = el.Click(proto.InputMouseButtonLeft, 1)
 	}
-	defer done()
-	err = chromedp.Do(pageCtx, chromedp.Click(chromedp.CSS(selector)))
-	return p.operationError(ctx, err)
+	return p.operationError(pageCtx, err)
 }
 
 // Fill sets the value of the element matched by selector and dispatches
@@ -125,44 +142,29 @@ func (p *Page) Fill(ctx context.Context, selector, value string) error {
 	if err := requireSelector(selector); err != nil {
 		return err
 	}
-	selectorJSON, err := json.Marshal(selector)
-	if err != nil {
-		return fmt.Errorf("browser: encode selector: %w", err)
+	pageCtx, cancel := operationContext(ctx)
+	defer cancel()
+	el, err := p.page.Context(pageCtx).Element(selector)
+	if err == nil {
+		_, err = el.Eval(`function(value) {
+			this.focus();
+			this.value = value;
+			this.dispatchEvent(new Event('input', {bubbles: true}));
+			this.dispatchEvent(new Event('change', {bubbles: true}));
+		}`, value)
 	}
-	valueJSON, err := json.Marshal(value)
-	if err != nil {
-		return fmt.Errorf("browser: encode fill value: %w", err)
-	}
-	expression := `(function(){` +
-		`const el=document.querySelector(` + string(selectorJSON) + `);` +
-		`if(!el){throw new Error("element not found");}` +
-		`el.focus();` +
-		`el.value=` + string(valueJSON) + `;` +
-		`el.dispatchEvent(new Event("input",{bubbles:true}));` +
-		`el.dispatchEvent(new Event("change",{bubbles:true}));` +
-		`return true;})()`
-
-	pageCtx, done, err := p.begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer done()
-	_, err = chromedp.Run(pageCtx, chromedp.Evaluate[bool](expression))
-	return p.operationError(ctx, err)
+	return p.operationError(pageCtx, err)
 }
 
-// Upload attaches files to the file input matched by selector.
+// Upload sets files on the file input matched by selector.
 func (p *Page) Upload(ctx context.Context, selector string, files []string) error {
 	if err := requireSelector(selector); err != nil {
 		return err
 	}
 	if len(files) == 0 {
-		return fmt.Errorf("%w: at least one upload file is required", ErrInvalidInput)
+		return fmt.Errorf("%w: upload files are required", ErrInvalidInput)
 	}
 	for _, file := range files {
-		if strings.TrimSpace(file) == "" {
-			return fmt.Errorf("%w: upload file path is empty", ErrInvalidInput)
-		}
 		info, err := os.Stat(file)
 		if err != nil {
 			return fmt.Errorf("browser: upload file %q: %w", file, err)
@@ -171,91 +173,53 @@ func (p *Page) Upload(ctx context.Context, selector string, files []string) erro
 			return fmt.Errorf("%w: upload path %q is a directory", ErrInvalidInput, file)
 		}
 	}
-	pageCtx, done, err := p.begin(ctx)
-	if err != nil {
-		return err
+	pageCtx, cancel := operationContext(ctx)
+	defer cancel()
+	el, err := p.page.Context(pageCtx).Element(selector)
+	if err == nil {
+		err = el.SetFiles(files)
 	}
-	defer done()
-	err = chromedp.Do(pageCtx, chromedp.SetUploadFiles(chromedp.CSS(selector), files))
-	return p.operationError(ctx, err)
+	return p.operationError(pageCtx, err)
 }
 
-// Screenshot captures the page as PNG bytes.
+// Screenshot captures the current viewport as PNG.
 func (p *Page) Screenshot(ctx context.Context) ([]byte, error) {
-	pageCtx, done, err := p.begin(ctx)
+	pageCtx, cancel := operationContext(ctx)
+	defer cancel()
+	result, err := p.page.Context(pageCtx).Screenshot(false, nil)
 	if err != nil {
-		return nil, err
+		return nil, p.operationError(pageCtx, err)
 	}
-	defer done()
-	data, err := chromedp.Run(pageCtx, chromedp.CaptureScreenshot())
-	if err != nil {
-		return nil, p.operationError(ctx, err)
-	}
-	return data, nil
+	return result, nil
 }
 
-// HTML returns the current page HTML.
+// HTML returns the page HTML.
 func (p *Page) HTML(ctx context.Context) (string, error) {
-	pageCtx, done, err := p.begin(ctx)
+	pageCtx, cancel := operationContext(ctx)
+	defer cancel()
+	result, err := p.page.Context(pageCtx).HTML()
 	if err != nil {
-		return "", err
+		return "", p.operationError(pageCtx, err)
 	}
-	defer done()
-	html, err := chromedp.Run(pageCtx, chromedp.Evaluate[string]("document.documentElement.outerHTML"))
-	if err != nil {
-		return "", p.operationError(ctx, err)
-	}
-	return html, nil
+	return result, nil
 }
 
-// markClosed marks the page closed without sending target commands. It is used
-// when the owning browser process is being closed as a whole.
-func (p *Page) markClosed() {
-	p.closeOnce.Do(func() {
-		p.closed.Store(true)
-		if p.owner != nil {
-			p.owner.removePage(p)
-		}
-	})
-}
-
-// Close closes the page. It is idempotent.
+// Close closes this page/tab. It is idempotent.
 func (p *Page) Close() error {
 	p.closeOnce.Do(func() {
-		p.closed.Store(true)
+		if p.closed.Swap(true) {
+			return
+		}
+		p.closeErr = p.page.Timeout(closeBrowserTimeout).Close()
 		if p.owner != nil {
 			p.owner.removePage(p)
 		}
-		if p.first {
-			if p.ctx == nil || p.targetID == "" {
-				return
-			}
-			ctx, cancel := context.WithTimeout(context.WithoutCancel(p.ctx), closeBrowserTimeout)
-			defer cancel()
-			_, p.closeErr = chromedp.CallBrowser(ctx, target.CloseTarget, target.CloseTargetParams{TargetID: p.targetID})
-			return
-		}
-		p.closeErr = closeChromeContext(p.ctx)
 	})
 	return p.closeErr
 }
 
-func (p *Page) begin(ctx context.Context) (context.Context, context.CancelFunc, error) {
-	if p.closed.Load() {
-		return nil, nil, ErrClosed
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, nil, err
-	}
-	pageCtx, cancel := context.WithCancel(p.ctx)
-	stop := context.AfterFunc(ctx, cancel)
-	return pageCtx, func() {
-		stop()
-		cancel()
-	}, nil
+func (p *Page) markClosed() {
+	p.closed.Store(true)
 }
 
 func (p *Page) operationError(ctx context.Context, err error) error {
