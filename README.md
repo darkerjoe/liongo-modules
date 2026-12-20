@@ -9,11 +9,12 @@ browser    通用浏览器运行时与 Workflow SPI
 
 ## 当前状态
 
-T-005：Workflow Runner 与参考工作流完成。
-
 ```text
 identity   密码/OAuth 最小认证、HashPassword/VerifyPassword、内存 Store 与 PrincipalResolver 测试
-browser    基于 chromedp v0.24.8 的 Manager/Worker/Context/Page 最小运行时与冒烟测试
+           v0.1.1：未知用户/无密码哈希账号执行等成本虚拟 PBKDF2，缓解时间侧信道
+browser    基于 chromedp v0.24.8 的 Manager/Worker/Context/Page 运行时与冒烟测试
+           v0.1.1：x/text 依赖升级；参考 Workflow 仅允许 http/https
+           v0.1.2：Runner Profile 早校验；Upload 拒绝目录
 browser/workflow   Workflow SPI 类型与 Registry；Runner 与 Schema 校验
 browser/reference  参考 Workflow（reference.page-info）
 ```
