@@ -9,18 +9,20 @@ browser    通用浏览器运行时与 Workflow SPI
 
 ## 当前状态
 
-T-004：browser 最小原型完成。
+T-005：Workflow Runner 与参考工作流完成。
 
 ```text
 identity   密码/OAuth 最小认证、HashPassword/VerifyPassword、内存 Store 与 PrincipalResolver 测试
 browser    基于 chromedp v0.24.8 的 Manager/Worker/Context/Page 最小运行时与冒烟测试
-browser/workflow   Workflow SPI 类型与 Registry 已实现并有基本测试；
-                  Runner 与参考 Workflow 由 T-005 提供
+browser/workflow   Workflow SPI 类型与 Registry；Runner 与 Schema 校验
+browser/reference  参考 Workflow（reference.page-info）
 ```
 
 identity 密码哈希使用标准库 PBKDF2-HMAC-SHA256（600,000 次迭代、16 字节随机盐、32 字节密钥），编码格式与迁移策略见生态文档 ADR-0009。
 
 browser 运行时每个 Context 拥有独立 Chrome 进程与 user data dir；`Profile` 非空时使用持久目录，空时为临时目录。`Headless=false` 为可见窗口，`true` 为 headless；`NoSandbox` 默认关闭。详见生态文档 ADR-0011 与 `design/browser-api.md`。
+
+Runner 使用 `browser.Runner`，按 Run 获取 Worker、按需懒启动浏览器 Context，并用 JSON Schema 校验 Workflow 输入；参考 Workflow 位于 `browser/reference`（`reference.page-info`）。详见生态文档 ADR-0012 与 `design/workflow-spi.md`。
 
 ## 设计与约束
 
@@ -88,8 +90,12 @@ browser/
   worker.go
   context.go
   page.go
+  runner.go
   browser_test.go
+  runner_test.go
   workflow/
     workflow.go
     workflow_test.go
+  reference/
+    workflow.go
 ```
