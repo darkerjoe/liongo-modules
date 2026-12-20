@@ -36,6 +36,17 @@ var (
 	ErrUnavailable        = errors.New("identity: unavailable")
 )
 
+// dummyPasswordHash is a valid PBKDF2 hash used to keep authentication work
+// comparable when a user record is absent or has no password hash.
+const dummyPasswordHash = "pbkdf2-sha256$600000$McBM83HP+ECOJNUzLVo5hA$1XDn2cT0aaravDUqY6laxfGceln9lHMvcQx5I9w8Xdo"
+
+func verifyDummyPassword(password string) {
+	if password == "" {
+		return
+	}
+	_, _ = VerifyPassword(dummyPasswordHash, password)
+}
+
 // User is an identity record. It does not carry organizations, roles, tenants,
 // or business profile data.
 type User struct {
@@ -149,6 +160,7 @@ func (s *Service) AuthenticatePassword(ctx context.Context, identifier, password
 	user, err := s.findUser(ctx, identifier)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
+			verifyDummyPassword(password)
 			s.authFailed(AuthPassword)
 			return Authenticated{}, ErrInvalidCredentials
 		}
@@ -158,6 +170,7 @@ func (s *Service) AuthenticatePassword(ctx context.Context, identifier, password
 		return Authenticated{}, fmt.Errorf("%w: store returned a user without an ID", ErrUnavailable)
 	}
 	if user.PasswordHash == "" {
+		verifyDummyPassword(password)
 		s.authFailed(AuthPassword)
 		return Authenticated{}, ErrInvalidCredentials
 	}

@@ -79,6 +79,9 @@ func (r *Runner) Run(ctx context.Context, name string, input json.RawMessage, op
 	if ctx.Err() != nil {
 		return workflow.Result{Status: workflow.StatusCancelled}, nil
 	}
+	if opts.Profile != "" && !validProfileName(opts.Profile) {
+		return workflow.Result{}, fmt.Errorf("%w: %q", ErrInvalidProfile, opts.Profile)
+	}
 
 	wf, ok := r.registry.Get(name)
 	if !ok {

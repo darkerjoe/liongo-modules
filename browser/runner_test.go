@@ -94,6 +94,14 @@ func TestNewRunnerRequiresDependencies(t *testing.T) {
 	}
 }
 
+func TestRunnerRejectsInvalidProfile(t *testing.T) {
+	runner, _ := newTestRunner(t, stubWorkflow{name: "test.profile"})
+	_, err := runner.Run(context.Background(), "test.profile", json.RawMessage(`{}`), RunOptions{Profile: "../escape"})
+	if !errors.Is(err, ErrInvalidProfile) {
+		t.Fatalf("error = %v, want ErrInvalidProfile", err)
+	}
+}
+
 func TestRunnerValidatesInput(t *testing.T) {
 	executed := false
 	wf := stubWorkflow{

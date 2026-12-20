@@ -35,7 +35,7 @@ design/browser-api.md    browser v0 接口
 design/workflow-spi.md   Workflow SPI v0
 ```
 
-框架文档位于 `C:\doc-workspace\liongo`；本轮与框架 v8.0.6 的对齐记录见 `design/framework-alignment.md`。
+框架文档位于 `C:\doc-workspace\liongo`；本轮与框架 v8.0.6 的对齐记录见 `design/framework-alignment.md`。用户文档位于 `C:\eco-workspace\liongo-ecosystem\docs`。
 
 核心约束：
 
@@ -86,8 +86,10 @@ identity job  需要读取框架私有仓库；依赖仓库 secret LIONGO_REPO_T
 
 ```text
 identity/v0.1.0
+identity/v0.1.1  认证时间侧信道缓解（未知用户执行等成本虚拟校验）
 browser/v0.1.0
 browser/v0.1.1  安全补丁：x/text 依赖升级、参考 Workflow 仅允许 http/https
+browser/v0.1.2  代码复审修复：Runner Profile 早校验、Upload 拒绝目录
 ```
 
 ## 目录

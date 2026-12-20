@@ -140,6 +140,14 @@ func TestManagerCloseRemovesTemporaryUserDataRoot(t *testing.T) {
 	}
 }
 
+func TestUploadRejectsDirectory(t *testing.T) {
+	page := &Page{}
+	err := page.Upload(context.Background(), "#file", []string{t.TempDir()})
+	if !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("error = %v, want ErrInvalidInput", err)
+	}
+}
+
 func TestWorkerRejectsInvalidProfile(t *testing.T) {
 	manager, err := NewManager(ManagerOptions{UserDataRoot: t.TempDir(), MaxWorkers: 1})
 	if err != nil {

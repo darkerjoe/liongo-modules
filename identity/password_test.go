@@ -8,6 +8,19 @@ import (
 	"testing"
 )
 
+func TestDummyPasswordHashIsWellFormed(t *testing.T) {
+	iterations, salt, key, err := parsePasswordHash(dummyPasswordHash)
+	if err != nil {
+		t.Fatalf("dummyPasswordHash: %v", err)
+	}
+	if iterations != defaultPasswordIterations {
+		t.Fatalf("dummy iterations = %d, want %d", iterations, defaultPasswordIterations)
+	}
+	if len(salt) != passwordSaltLength || len(key) != passwordKeyLength {
+		t.Fatalf("dummy salt/key lengths = %d/%d", len(salt), len(key))
+	}
+}
+
 func TestHashPasswordDefaultFormatAndVerify(t *testing.T) {
 	const password = "correct horse battery staple"
 	hash, err := HashPassword(password)

@@ -163,8 +163,12 @@ func (p *Page) Upload(ctx context.Context, selector string, files []string) erro
 		if strings.TrimSpace(file) == "" {
 			return fmt.Errorf("%w: upload file path is empty", ErrInvalidInput)
 		}
-		if _, err := os.Stat(file); err != nil {
+		info, err := os.Stat(file)
+		if err != nil {
 			return fmt.Errorf("browser: upload file %q: %w", file, err)
+		}
+		if info.IsDir() {
+			return fmt.Errorf("%w: upload path %q is a directory", ErrInvalidInput, file)
 		}
 	}
 	pageCtx, done, err := p.begin(ctx)
