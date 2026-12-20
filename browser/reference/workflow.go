@@ -6,6 +6,7 @@ package reference
 import (
 	"context"
 	"encoding/json"
+	"net/url"
 	"time"
 
 	"github.com/darkerjoe/liongo-modules/browser/workflow"
@@ -26,9 +27,9 @@ func (Workflow) Description() string {
 
 func (Workflow) Risk() workflow.Risk {
 	return workflow.Risk{
-		Level:        workflow.RiskLow,
+		Level:        workflow.RiskMedium,
 		Capabilities: []string{"browser", "network"},
-		Description:  "opens a URL in the browser and reads the page title",
+		Description:  "opens an http/https URL in the browser and reads the page title",
 	}
 }
 
@@ -55,6 +56,10 @@ func (Workflow) Run(ctx context.Context, env workflow.Environment, raw json.RawM
 	var in input
 	if err := json.Unmarshal(raw, &in); err != nil {
 		return failed("invalid input"), nil
+	}
+	parsedURL, err := url.Parse(in.URL)
+	if err != nil || parsedURL.Host == "" || (parsedURL.Scheme != "http" && parsedURL.Scheme != "https") {
+		return failed("url must be an http or https URL"), nil
 	}
 	browser := env.Browser()
 	if browser == nil {

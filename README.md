@@ -87,6 +87,7 @@ identity job  需要读取框架私有仓库；依赖仓库 secret LIONGO_REPO_T
 ```text
 identity/v0.1.0
 browser/v0.1.0
+browser/v0.1.1  安全补丁：x/text 依赖升级、参考 Workflow 仅允许 http/https
 ```
 
 ## 目录

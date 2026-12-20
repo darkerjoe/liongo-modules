@@ -1,9 +1,11 @@
 package browser
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"os"
 	"strings"
 	"testing"
@@ -378,6 +380,66 @@ func TestRunnerDoesNotStartBrowserForNonBrowserWorkflow(t *testing.T) {
 	}
 	if result.Status != workflow.StatusSucceeded {
 		t.Fatalf("status = %q, want succeeded", result.Status)
+	}
+}
+
+func TestRunnerLogsDoNotContainInputOrOutput(t *testing.T) {
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	manager, err := NewManager(ManagerOptions{
+		ExecutablePath: testExecutable(t),
+		UserDataRoot:   t.TempDir(),
+		Headless:       true,
+		MaxWorkers:     1,
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer manager.Close()
+
+	registry := workflow.NewRegistry()
+	wf := stubWorkflow{
+		name:   "test.logging",
+		schema: json.RawMessage(`{"type":"object","required":["secret"]}`),
+		run: func(context.Context, workflow.Environment, json.RawMessage) (workflow.Result, error) {
+			return workflow.Result{
+				Status: workflow.StatusSucceeded,
+				Output: json.RawMessage(`{"token":"OUTPUT_SECRET_456"}`),
+			}, nil
+		},
+	}
+	if err := registry.Register(wf); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	runner, err := NewRunner(RunnerOptions{Manager: manager, Registry: registry, Logger: logger})
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+	if _, err := runner.Run(context.Background(), wf.name, json.RawMessage(`{"secret":"INPUT_SECRET_123"}`), RunOptions{}); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	output := logs.String()
+	if strings.Contains(output, "INPUT_SECRET_123") || strings.Contains(output, "OUTPUT_SECRET_456") {
+		t.Fatalf("runner log contains input or output secret: %s", output)
+	}
+	if !strings.Contains(output, "workflow run started") {
+		t.Fatalf("expected runner lifecycle logs, got: %s", output)
+	}
+}
+
+func TestReferenceWorkflowRejectsNonHTTPURL(t *testing.T) {
+	runner, _ := newTestRunner(t, reference.New())
+	result, err := runner.Run(
+		context.Background(),
+		reference.New().Name(),
+		json.RawMessage(`{"url":"file:///etc/passwd"}`),
+		RunOptions{},
+	)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if result.Status != workflow.StatusFailed || !strings.Contains(result.Error, "http or https") {
+		t.Fatalf("result = %+v, want failed with http/https error", result)
 	}
 }
 
