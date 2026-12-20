@@ -1,0 +1,78 @@
+name: ci
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  browser:
+    name: browser module
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+      - name: Format check
+        working-directory: browser
+        run: test -z "$(gofmt -l .)"
+      - name: Build
+        working-directory: browser
+        run: go build ./...
+      - name: Vet
+        working-directory: browser
+        run: go vet ./...
+      - name: Test
+        working-directory: browser
+        run: go test ./... -count=1 -timeout 300s
+
+  identity:
+    name: identity module
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      LIONGO_REPO_TOKEN: ${{ secrets.LIONGO_REPO_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+      - name: Format check
+        working-directory: identity
+        run: test -z "$(gofmt -l .)"
+      - name: Check framework access
+        id: framework
+        run: |
+          if [ -n "$LIONGO_REPO_TOKEN" ]; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+            git config --global url."https://x-access-token:${LIONGO_REPO_TOKEN}@github.com/".insteadOf "https://github.com/"
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::LIONGO_REPO_TOKEN is not configured; identity module build/test is skipped."
+          fi
+      - name: Build
+        if: steps.framework.outputs.available == 'true'
+        working-directory: identity
+        env:
+          GOPRIVATE: github.com/darkerjoe/liongo
+        run: |
+          go mod download
+          go build ./...
+      - name: Vet
+        if: steps.framework.outputs.available == 'true'
+        working-directory: identity
+        env:
+          GOPRIVATE: github.com/darkerjoe/liongo
+        run: go vet ./...
+      - name: Test
+        if: steps.framework.outputs.available == 'true'
+        working-directory: identity
+        env:
+          GOPRIVATE: github.com/darkerjoe/liongo
+        run: go test ./... -count=1 -timeout 300s

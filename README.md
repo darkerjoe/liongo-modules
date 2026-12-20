@@ -72,6 +72,23 @@ go test ./...
 
 browser 的冒烟测试需要 Chrome/Chromium；找不到浏览器时测试会跳过，可用 `LIONGO_BROWSER_PATH` 指定可执行文件。
 
+## CI 与发布
+
+CI 工作流位于 `.github/workflows/ci.yml`：
+
+```text
+browser job   自包含；运行 gofmt / go build / go vet / go test
+identity job  需要读取框架私有仓库；依赖仓库 secret LIONGO_REPO_TOKEN
+              （对 darkerjoe/liongo 有读权限）；未配置时发出警告并跳过身份模块构建/测试
+```
+
+模块使用独立 tag，格式为 `<module>/vX.Y.Z`：
+
+```text
+identity/v0.1.0
+browser/v0.1.0
+```
+
 ## 目录
 
 ```text
