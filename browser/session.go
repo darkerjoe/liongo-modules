@@ -181,16 +181,37 @@ func (s *browserSession) releasePage(page *rod.Page) {
 		_ = page.Close()
 		return
 	}
-	resetCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	err := page.Context(resetCtx).Navigate("about:blank")
+	resetCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	resetPage := page.Context(resetCtx)
+	wait := resetPage.EachEvent(func(e *proto.PageJavascriptDialogOpening) {
+		// A pooled page may have unsaved form state and a beforeunload
+		// handler. Accept the dialog so releasing the page cannot block.
+		_ = proto.PageHandleJavaScriptDialog{Accept: true}.Call(resetPage)
+	})
+	go wait()
+	time.Sleep(10 * time.Millisecond)
+	err := resetPage.Navigate("about:blank")
 	if err == nil {
-		err = page.Context(resetCtx).WaitLoad()
+		err = resetPage.WaitLoad()
 	}
-	cancel()
 	if err != nil {
-		_ = page.Close()
+		// The reset failed (for example the tab navigated concurrently or a
+		// dialog still blocked it). Do not leave the tab in limbo: try to
+		// dismiss an open dialog and close it with an independent deadline.
+		_ = proto.PageHandleJavaScriptDialog{Accept: true}.Call(page)
+		closeCtx, closeCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		closePage := page.Context(closeCtx)
+		closeWait := closePage.EachEvent(func(e *proto.PageJavascriptDialogOpening) {
+			_ = proto.PageHandleJavaScriptDialog{Accept: true}.Call(closePage)
+		})
+		go closeWait()
+		time.Sleep(10 * time.Millisecond)
+		_ = closePage.Close()
+		closeCancel()
 		return
 	}
+	cancel()
 
 	s.mu.Lock()
 	if !s.closed && len(s.pagePool) < s.manager.pagePoolSize {
