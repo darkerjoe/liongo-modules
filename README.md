@@ -16,7 +16,7 @@ browser    基于 Rod v0.116.2 的 Manager/Worker/Context/Page 运行时与冒�
            v0.1.1：x/text 依赖升级；参考 Workflow 仅允许 http/https
            v0.1.2：Runner Profile 早校验；Upload 拒绝目录
            v0.2.0：Rod 驱动；持久 Profile 跨 Run 复用；AutoDownloadBrowser；Runner.Close
-           v0.3.0：Manager 会话池/空闲回收/健康检查、Page 池、扩展 Page 能力、检查点、AccountManager
+           v0.3.0：Manager 会话池/空闲回收/健康检查、Page 池、扩展 Page 能力、检查点、AccountManager、Page beforeunload 修复
 browser/workflow   Workflow SPI 类型与 Registry；Runner 与 Schema 校验
 browser/reference  参考 Workflow（reference.page-info）
 ```
@@ -94,7 +94,7 @@ browser/v0.1.0
 browser/v0.1.1  安全补丁：x/text 依赖升级、参考 Workflow 仅允许 http/https
 browser/v0.1.2  代码复审修复：Runner Profile 早校验、Upload 拒绝目录
 browser/v0.2.0  Rod 驱动、持久 Profile 会话复用、AutoDownloadBrowser、Runner.Close
-browser/v0.3.0  会话池/空闲回收/健康检查、Page 池、扩展 Page 能力、检查点、AccountManager
+browser/v0.3.0  会话池/空闲回收/健康检查、Page 池、扩展 Page 能力、检查点、AccountManager、Page beforeunload 修复
 ```
 
 ## 目录
