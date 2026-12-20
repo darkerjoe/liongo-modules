@@ -9,24 +9,36 @@ import (
 	"path/filepath"
 	"sync"
 	"sync/atomic"
+	"time"
+)
+
+const (
+	defaultIdleTimeout         = 5 * time.Minute
+	defaultHealthCheckInterval = 30 * time.Second
+	defaultPagePoolSize        = 4
 )
 
 // ManagerOptions configures a Manager.
 type ManagerOptions struct {
-	ExecutablePath      string       // empty: locate a system Chrome/Chromium; non-empty: use this executable
-	AutoDownloadBrowser bool         // true: allow Rod to download a pinned Chromium when no executable is found
-	UserDataRoot        string       // empty: Manager creates a temporary root and removes it on Close
-	Headless            bool         // true: headless browser; false: visible window
-	NoSandbox           bool         // default false; no-sandbox must be enabled explicitly
-	MaxWorkers          int          // <= 0: implementation default (1)
-	Logger              *slog.Logger // optional; nil discards logs
+	ExecutablePath      string        // empty: check LIONGO_BROWSER_PATH, then locate a system browser
+	AutoDownloadBrowser bool          // true: allow Rod to download a pinned Chromium when no executable is found
+	UserDataRoot        string        // empty: Manager creates a temporary root and removes it on Close
+	Headless            bool          // true: headless browser; false: visible window
+	NoSandbox           bool          // default false; no-sandbox must be enabled explicitly
+	MaxWorkers          int           // <= 0: implementation default (1)
+	IdleTimeout         time.Duration // <= 0: implementation default (5m)
+	HealthCheckInterval time.Duration // <= 0: implementation default (30s)
+	PagePoolSize        int           // <= 0: implementation default (4)
+	Logger              *slog.Logger  // optional; nil discards logs
 }
 
-// Manager limits concurrent browser workers and owns their lifecycle.
+// Manager limits concurrent browser workers, owns the persistent browser pool,
+// and manages idle/browser health.
 //
-// Workers are not pooled browser processes: Acquire returns a fresh Worker,
-// and Release closes that Worker and all of its Contexts before freeing the
-// concurrency slot.
+// Workers are execution leases: Acquire returns a fresh Worker and Release
+// closes that Worker and all of its Context leases. Persistent browser
+// sessions are owned by the Manager and reused across Context leases until
+// their idle timeout or Manager.Close.
 type Manager struct {
 	opts           ManagerOptions
 	logger         *slog.Logger
@@ -34,6 +46,10 @@ type Manager struct {
 	rootDir        string
 	ownsRoot       bool
 	executablePath string
+
+	idleTimeout         time.Duration
+	healthCheckInterval time.Duration
+	pagePoolSize        int
 
 	sem       chan struct{}
 	closeCh   chan struct{}
@@ -44,8 +60,10 @@ type Manager struct {
 	workersMu sync.Mutex
 	workers   map[*Worker]struct{}
 
-	profilesMu sync.Mutex
-	profiles   map[string]struct{}
+	sessionsMu  sync.Mutex
+	sessions    map[string]*browserSession
+	allSessions map[*browserSession]struct{}
+	janitorWG   sync.WaitGroup
 }
 
 // NewManager validates options and creates a Manager. It does not start a
@@ -58,6 +76,18 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 	maxWorkers := opts.MaxWorkers
 	if maxWorkers <= 0 {
 		maxWorkers = 1
+	}
+	idleTimeout := opts.IdleTimeout
+	if idleTimeout <= 0 {
+		idleTimeout = defaultIdleTimeout
+	}
+	healthCheckInterval := opts.HealthCheckInterval
+	if healthCheckInterval <= 0 {
+		healthCheckInterval = defaultHealthCheckInterval
+	}
+	pagePoolSize := opts.PagePoolSize
+	if pagePoolSize <= 0 {
+		pagePoolSize = defaultPagePoolSize
 	}
 
 	rootDir := opts.UserDataRoot
@@ -102,18 +132,28 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 	}
 	opts.ExecutablePath = executablePath
 
-	return &Manager{
-		opts:           opts,
-		logger:         logger,
-		maxWorkers:     maxWorkers,
-		rootDir:        rootDir,
-		ownsRoot:       ownsRoot,
-		executablePath: executablePath,
-		sem:            make(chan struct{}, maxWorkers),
-		closeCh:        make(chan struct{}),
-		workers:        make(map[*Worker]struct{}),
-		profiles:       make(map[string]struct{}),
-	}, nil
+	m := &Manager{
+		opts:                opts,
+		logger:              logger,
+		maxWorkers:          maxWorkers,
+		rootDir:             rootDir,
+		ownsRoot:            ownsRoot,
+		executablePath:      executablePath,
+		idleTimeout:         idleTimeout,
+		healthCheckInterval: healthCheckInterval,
+		pagePoolSize:        pagePoolSize,
+		sem:                 make(chan struct{}, maxWorkers),
+		closeCh:             make(chan struct{}),
+		workers:             make(map[*Worker]struct{}),
+		sessions:            make(map[string]*browserSession),
+		allSessions:         make(map[*browserSession]struct{}),
+	}
+	m.janitorWG.Add(1)
+	go func() {
+		defer m.janitorWG.Done()
+		m.janitor()
+	}()
+	return m, nil
 }
 
 // Acquire reserves a worker slot and returns a fresh Worker. It blocks until a
@@ -154,9 +194,10 @@ func (m *Manager) Acquire(ctx context.Context) (*Worker, error) {
 	return w, nil
 }
 
-// Release closes the Worker (and all of its Contexts) and frees its slot.
-// Calling Release more than once, or with a Worker from another Manager, is a
-// no-op.
+// Release closes the Worker (and releases all of its Context leases) and frees
+// its slot. Persistent browser sessions remain in the Manager pool until their
+// idle timeout or Manager.Close. Calling Release more than once, or with a
+// Worker from another Manager, is a no-op.
 func (m *Manager) Release(w *Worker) {
 	if w == nil || w.manager != m {
 		return
@@ -174,8 +215,8 @@ func (m *Manager) Release(w *Worker) {
 	m.logger.Debug("browser: worker released")
 }
 
-// Close closes all active Workers and removes the temporary user data root if
-// the Manager created one. It is idempotent.
+// Close closes all active Workers, all pooled browser sessions, and removes
+// the temporary user data root if the Manager created one. It is idempotent.
 func (m *Manager) Close() error {
 	m.closeOnce.Do(func() {
 		m.closed.Store(true)
@@ -195,6 +236,21 @@ func (m *Manager) Close() error {
 				errs = append(errs, err)
 			}
 		}
+
+		m.sessionsMu.Lock()
+		sessions := make([]*browserSession, 0, len(m.allSessions))
+		for s := range m.allSessions {
+			sessions = append(sessions, s)
+		}
+		m.sessions = nil
+		m.allSessions = nil
+		m.sessionsMu.Unlock()
+		for _, s := range sessions {
+			if err := s.close(); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		m.janitorWG.Wait()
 		if m.ownsRoot {
 			if err := os.RemoveAll(m.rootDir); err != nil {
 				errs = append(errs, fmt.Errorf("browser: remove user data root: %w", err))
@@ -205,21 +261,166 @@ func (m *Manager) Close() error {
 	return m.closeErr
 }
 
-func (m *Manager) claimProfile(name string) error {
-	m.profilesMu.Lock()
-	defer m.profilesMu.Unlock()
-	if m.closed.Load() {
-		return ErrClosed
+func (m *Manager) janitor() {
+	ticker := time.NewTicker(m.healthCheckInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-m.closeCh:
+			return
+		case <-ticker.C:
+			m.checkSessions()
+		}
 	}
-	if _, ok := m.profiles[name]; ok {
-		return fmt.Errorf("%w: %q", ErrProfileInUse, name)
-	}
-	m.profiles[name] = struct{}{}
-	return nil
 }
 
-func (m *Manager) releaseProfile(name string) {
-	m.profilesMu.Lock()
-	defer m.profilesMu.Unlock()
-	delete(m.profiles, name)
+func (m *Manager) checkSessions() {
+	m.sessionsMu.Lock()
+	sessions := make([]*browserSession, 0, len(m.allSessions))
+	for s := range m.allSessions {
+		sessions = append(sessions, s)
+	}
+	m.sessionsMu.Unlock()
+	for _, s := range sessions {
+		if s.isClosed() || !s.healthy() {
+			m.removeSession(s)
+		}
+	}
+}
+
+func (m *Manager) removeSession(s *browserSession) {
+	m.sessionsMu.Lock()
+	if s.profileName != "" && m.sessions[s.profileName] == s {
+		delete(m.sessions, s.profileName)
+	}
+	delete(m.allSessions, s)
+	m.sessionsMu.Unlock()
+	_ = s.close()
+}
+
+func (m *Manager) acquireSession(ctx context.Context, profile string) (*browserSession, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if profile != "" {
+		for {
+			m.sessionsMu.Lock()
+			if m.closed.Load() {
+				m.sessionsMu.Unlock()
+				return nil, ErrClosed
+			}
+			if s := m.sessions[profile]; s != nil {
+				if !s.isClosed() && s.healthy() {
+					s.mu.Lock()
+					s.refs++
+					if s.idleTimer != nil {
+						s.idleTimer.Stop()
+						s.idleTimer = nil
+					}
+					s.mu.Unlock()
+					m.sessionsMu.Unlock()
+					return s, nil
+				}
+				delete(m.sessions, profile)
+				delete(m.allSessions, s)
+				m.sessionsMu.Unlock()
+				_ = s.close()
+				continue
+			}
+			s, err := m.startSession(ctx, profile)
+			if err != nil {
+				m.sessionsMu.Unlock()
+				return nil, err
+			}
+			s.mu.Lock()
+			s.refs = 1
+			s.mu.Unlock()
+			m.sessions[profile] = s
+			m.allSessions[s] = struct{}{}
+			m.sessionsMu.Unlock()
+			return s, nil
+		}
+	}
+
+	m.sessionsMu.Lock()
+	if m.closed.Load() {
+		m.sessionsMu.Unlock()
+		return nil, ErrClosed
+	}
+	m.sessionsMu.Unlock()
+	s, err := m.startSession(ctx, "")
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	s.refs = 1
+	s.mu.Unlock()
+	m.sessionsMu.Lock()
+	if m.closed.Load() {
+		m.sessionsMu.Unlock()
+		_ = s.close()
+		return nil, ErrClosed
+	}
+	m.allSessions[s] = struct{}{}
+	m.sessionsMu.Unlock()
+	return s, nil
+}
+
+func (m *Manager) releaseSession(s *browserSession) {
+	if s == nil {
+		return
+	}
+	m.sessionsMu.Lock()
+	if m.closed.Load() {
+		m.sessionsMu.Unlock()
+		return
+	}
+	s.mu.Lock()
+	if s.refs > 0 {
+		s.refs--
+	}
+	zero := s.refs == 0
+	ephemeral := s.ephemeral
+	if zero && !ephemeral {
+		if s.idleTimer == nil {
+			s.idleTimer = time.AfterFunc(m.idleTimeout, func() {
+				m.evictIdle(s)
+			})
+		} else {
+			s.idleTimer.Reset(m.idleTimeout)
+		}
+	}
+	s.mu.Unlock()
+	if zero && ephemeral {
+		delete(m.allSessions, s)
+		m.sessionsMu.Unlock()
+		_ = s.close()
+		return
+	}
+	m.sessionsMu.Unlock()
+}
+
+func (m *Manager) evictIdle(s *browserSession) {
+	m.sessionsMu.Lock()
+	if m.closed.Load() {
+		m.sessionsMu.Unlock()
+		return
+	}
+	s.mu.Lock()
+	idle := s.refs == 0
+	s.idleTimer = nil
+	s.mu.Unlock()
+	if !idle {
+		m.sessionsMu.Unlock()
+		return
+	}
+	if s.profileName != "" && m.sessions[s.profileName] == s {
+		delete(m.sessions, s.profileName)
+	}
+	delete(m.allSessions, s)
+	m.sessionsMu.Unlock()
+	_ = s.close()
 }

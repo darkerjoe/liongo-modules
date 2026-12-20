@@ -16,30 +16,32 @@ import (
 
 // RunnerOptions configures a Runner.
 type RunnerOptions struct {
-	Manager  *Manager
-	Registry *workflow.Registry
-	Logger   *slog.Logger          // optional; nil discards logs
-	Human    workflow.HumanHandler // optional default human handler
+	Manager     *Manager
+	Registry    *workflow.Registry
+	Logger      *slog.Logger             // optional; nil discards logs
+	Human       workflow.HumanHandler    // optional default human handler
+	Checkpoints workflow.CheckpointStore // optional checkpoint store
 }
 
 // Runner executes registered workflows.
 //
 // A Run validates input against the workflow's InputSchema and lazily starts a
-// browser only if the workflow asks for browser capability. Persistent Profiles
-// reuse one Worker and Context across Runs; ephemeral Profiles create and close
-// a Context per Run. Pages are always closed at the end of a Run.
+// browser only if the workflow asks for browser capability. Each Run leases a
+// Context from the Manager pool; persistent Profiles reuse their browser
+// session across Runs, while ephemeral Profiles create and close a session per
+// Run. Pages are always released at the end of a Run.
 type Runner struct {
-	manager  *Manager
-	registry *workflow.Registry
-	logger   *slog.Logger
-	human    workflow.HumanHandler
+	manager     *Manager
+	registry    *workflow.Registry
+	logger      *slog.Logger
+	human       workflow.HumanHandler
+	checkpoints workflow.CheckpointStore
 
 	schemasMu sync.Mutex
 	schemas   map[string]*jsonschema.Schema
 
 	sessionMu sync.Mutex
 	worker    *Worker
-	contexts  map[string]*Context
 	closed    bool
 }
 
@@ -49,6 +51,9 @@ type RunOptions struct {
 	Human workflow.HumanHandler
 	// Profile selects a persistent browser profile. Empty uses an ephemeral one.
 	Profile string
+	// CheckpointKey enables workflow-specific checkpoint load/save for this
+	// Run when RunnerOptions.Checkpoints is configured.
+	CheckpointKey string
 }
 
 // NewRunner validates required dependencies and creates a Runner.
@@ -64,17 +69,17 @@ func NewRunner(opts RunnerOptions) (*Runner, error) {
 		logger = slog.New(slog.DiscardHandler)
 	}
 	return &Runner{
-		manager:  opts.Manager,
-		registry: opts.Registry,
-		logger:   logger,
-		human:    opts.Human,
-		schemas:  make(map[string]*jsonschema.Schema),
-		contexts: make(map[string]*Context),
+		manager:     opts.Manager,
+		registry:    opts.Registry,
+		logger:      logger,
+		human:       opts.Human,
+		checkpoints: opts.Checkpoints,
+		schemas:     make(map[string]*jsonschema.Schema),
 	}, nil
 }
 
-// Close releases cached persistent contexts and the Runner's Worker. It is
-// idempotent. Manager.Close also closes the Worker and its Contexts.
+// Close releases the Runner's Worker. Persistent browser sessions remain in
+// the Manager pool until idle timeout or Manager.Close. It is idempotent.
 func (r *Runner) Close() error {
 	r.sessionMu.Lock()
 	if r.closed {
@@ -82,22 +87,13 @@ func (r *Runner) Close() error {
 		return nil
 	}
 	r.closed = true
-	contexts := r.contexts
-	r.contexts = nil
 	worker := r.worker
 	r.worker = nil
 	r.sessionMu.Unlock()
-
-	var errs []error
-	for _, c := range contexts {
-		if err := c.Close(); err != nil {
-			errs = append(errs, err)
-		}
-	}
 	if worker != nil {
 		r.manager.Release(worker)
 	}
-	return errors.Join(errs...)
+	return nil
 }
 
 // Run executes the named workflow with input.
@@ -127,6 +123,26 @@ func (r *Runner) Run(ctx context.Context, name string, input json.RawMessage, op
 	if err := validateInput(schema, input); err != nil {
 		return workflow.Result{}, fmt.Errorf("browser: workflow %q input: %w", name, err)
 	}
+	if opts.CheckpointKey != "" && r.checkpoints == nil {
+		return workflow.Result{}, fmt.Errorf("%w: checkpoint key requires a checkpoint store", ErrInvalidInput)
+	}
+	var cpState *checkpointState
+	if opts.CheckpointKey != "" {
+		loaded, ok, err := r.checkpoints.Load(ctx, opts.CheckpointKey)
+		if err != nil {
+			if ctx.Err() != nil {
+				return workflow.Result{Status: workflow.StatusCancelled}, nil
+			}
+			return workflow.Result{}, fmt.Errorf("browser: load checkpoint for workflow %q: %w", name, err)
+		}
+		if ok {
+			cpState = newCheckpointState(r.checkpoints, opts.CheckpointKey, loaded)
+		} else {
+			cpState = newCheckpointState(r.checkpoints, opts.CheckpointKey, nil)
+		}
+	} else {
+		cpState = newCheckpointState(nil, "", nil)
+	}
 
 	r.sessionMu.Lock()
 	closed := r.closed
@@ -135,7 +151,7 @@ func (r *Runner) Run(ctx context.Context, name string, input json.RawMessage, op
 		return workflow.Result{}, ErrClosed
 	}
 
-	state := &runState{runner: r, profile: opts.Profile, pages: make([]*Page, 0)}
+	state := &runState{runner: r, profile: opts.Profile, pages: make([]*Page, 0), localContext: true}
 	defer func() {
 		if err := state.close(); err != nil {
 			r.logger.Debug("browser: workflow browser cleanup failed", "workflow", name)
@@ -151,9 +167,10 @@ func (r *Runner) Run(ctx context.Context, name string, input json.RawMessage, op
 	}
 	runLogger := r.logger.With("workflow", name)
 	env := &runEnvironment{
-		logger: runLogger,
-		human:  human,
-		state:  state,
+		logger:     runLogger,
+		human:      human,
+		state:      state,
+		checkpoint: cpState,
 	}
 
 	runLogger.Debug("browser: workflow run started")
@@ -170,6 +187,11 @@ func (r *Runner) Run(ctx context.Context, name string, input json.RawMessage, op
 	if err := validateWorkflowResult(result); err != nil {
 		runLogger.Debug("browser: workflow result contract violation")
 		return workflow.Result{}, err
+	}
+	if result.Status == workflow.StatusSucceeded && opts.CheckpointKey != "" {
+		if err := cpState.delete(ctx); err != nil {
+			runLogger.Debug("browser: checkpoint cleanup failed", "error", err)
+		}
 	}
 	runLogger.Debug("browser: workflow run finished", "status", string(result.Status))
 	return result, nil
@@ -251,22 +273,13 @@ func validateWorkflowResult(result workflow.Result) error {
 	return nil
 }
 
-// acquireContext returns the Context for one Run. Persistent Profiles share a
-// cached Context; ephemeral Profiles get a private Context that the Run closes.
+// acquireContext leases a Context for one Run. The Manager owns the underlying
+// browser session; the Run always closes its Context lease at the end.
 func (r *Runner) acquireContext(ctx context.Context, profile string) (*Context, bool, error) {
 	r.sessionMu.Lock()
 	if r.closed {
 		r.sessionMu.Unlock()
 		return nil, false, ErrClosed
-	}
-	if profile != "" {
-		if c := r.contexts[profile]; c != nil {
-			if !c.isClosed() {
-				r.sessionMu.Unlock()
-				return c, false, nil
-			}
-			delete(r.contexts, profile)
-		}
 	}
 	if r.worker == nil {
 		worker, err := r.manager.Acquire(ctx)
@@ -277,18 +290,13 @@ func (r *Runner) acquireContext(ctx context.Context, profile string) (*Context, 
 		r.worker = worker
 	}
 	worker := r.worker
-	// Creating a persistent Context is serialized so concurrent Runs for the
-	// same Profile cannot launch two browsers with the same user data dir.
+	r.sessionMu.Unlock()
+
 	c, err := worker.NewContext(ctx, ContextOptions{Profile: profile})
 	if err != nil {
-		r.sessionMu.Unlock()
 		return nil, false, err
 	}
-	if profile != "" {
-		r.contexts[profile] = c
-	}
-	r.sessionMu.Unlock()
-	return c, profile == "", nil
+	return c, true, nil
 }
 
 type runState struct {
@@ -354,9 +362,10 @@ func (s *runState) close() error {
 }
 
 type runEnvironment struct {
-	logger *slog.Logger
-	human  workflow.HumanHandler
-	state  *runState
+	logger     *slog.Logger
+	human      workflow.HumanHandler
+	state      *runState
+	checkpoint *checkpointState
 }
 
 func (e *runEnvironment) Logger() *slog.Logger         { return e.logger }
@@ -364,6 +373,20 @@ func (e *runEnvironment) Human() workflow.HumanHandler { return e.human }
 func (e *runEnvironment) Browser() workflow.Browser {
 	return &runBrowser{state: e.state}
 }
+func (e *runEnvironment) CheckpointKey() string {
+	return e.checkpoint.checkpointKey()
+}
+func (e *runEnvironment) Checkpoint() json.RawMessage {
+	return e.checkpoint.checkpoint()
+}
+func (e *runEnvironment) SaveCheckpoint(ctx context.Context, state json.RawMessage) error {
+	return e.checkpoint.save(ctx, state)
+}
+func (e *runEnvironment) DeleteCheckpoint(ctx context.Context) error {
+	return e.checkpoint.delete(ctx)
+}
+
+var _ workflow.CheckpointEnvironment = (*runEnvironment)(nil)
 
 type runBrowser struct {
 	state *runState

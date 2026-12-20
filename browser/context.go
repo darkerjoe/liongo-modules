@@ -4,16 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
-	"os"
-	"path/filepath"
 	"sync"
-	"time"
-
-	"github.com/go-rod/rod"
-	"github.com/go-rod/rod/lib/launcher"
-	"github.com/go-rod/rod/lib/proto"
 )
 
 // ContextOptions configures a browsing context.
@@ -23,19 +15,13 @@ type ContextOptions struct {
 	Profile string
 }
 
-// Context is an isolated browsing context. It owns one browser process and
-// hosts one or more Pages.
+// Context is a lease on a browser session. Persistent Profiles share one
+// session across Contexts; ephemeral Profiles get a private session.
 type Context struct {
 	worker  *Worker
 	manager *Manager
 	logger  *slog.Logger
-
-	browser  *rod.Browser
-	launcher *launcher.Launcher
-
-	profileDir  string
-	profileName string
-	ephemeral   bool
+	session *browserSession
 
 	mu     sync.Mutex
 	pages  map[*Page]struct{}
@@ -45,97 +31,19 @@ type Context struct {
 	closeErr  error
 }
 
-type rodDiscardLogger struct{}
-
-func (rodDiscardLogger) Println(...any) {}
-
 func (w *Worker) startContext(ctx context.Context, opts ContextOptions) (*Context, error) {
 	manager := w.manager
-
-	var profileDir, profileName string
-	ephemeral := false
-	if opts.Profile == "" {
-		dir, err := os.MkdirTemp(manager.rootDir, "context-")
-		if err != nil {
-			return nil, fmt.Errorf("browser: create temporary context directory: %w", err)
-		}
-		profileDir = dir
-		ephemeral = true
-	} else {
-		if !validProfileName(opts.Profile) {
-			return nil, fmt.Errorf("%w: %q", ErrInvalidProfile, opts.Profile)
-		}
-		if err := manager.claimProfile(opts.Profile); err != nil {
-			return nil, err
-		}
-		profileName = opts.Profile
-		profileDir = filepath.Join(manager.rootDir, "profiles", opts.Profile)
-		if err := os.MkdirAll(profileDir, 0o700); err != nil {
-			manager.releaseProfile(profileName)
-			return nil, fmt.Errorf("browser: create profile directory: %w", err)
-		}
-	}
-
-	cleanup := func() {
-		if ephemeral {
-			_ = os.RemoveAll(profileDir)
-		}
-		if profileName != "" {
-			manager.releaseProfile(profileName)
-		}
-	}
-
-	browser, l, err := startBrowser(ctx, manager, profileDir)
+	session, err := manager.acquireSession(ctx, opts.Profile)
 	if err != nil {
-		cleanup()
 		return nil, err
 	}
-
 	return &Context{
-		worker:      w,
-		manager:     manager,
-		logger:      w.logger,
-		browser:     browser,
-		launcher:    l,
-		profileDir:  profileDir,
-		profileName: profileName,
-		ephemeral:   ephemeral,
-		pages:       make(map[*Page]struct{}),
+		worker:  w,
+		manager: manager,
+		logger:  w.logger,
+		session: session,
+		pages:   make(map[*Page]struct{}),
 	}, nil
-}
-
-func startBrowser(ctx context.Context, manager *Manager, profileDir string) (*rod.Browser, *launcher.Launcher, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	l := launcher.New().
-		UserDataDir(profileDir).
-		Headless(manager.opts.Headless).
-		NoSandbox(manager.opts.NoSandbox).
-		Logger(io.Discard)
-
-	switch {
-	case manager.executablePath != "":
-		l.Bin(manager.executablePath)
-	case !manager.opts.AutoDownloadBrowser:
-		path, ok := launcher.LookPath()
-		if !ok {
-			return nil, nil, errors.New("browser: Chrome/Chromium not found; set ExecutablePath or LIONGO_BROWSER_PATH, or enable AutoDownloadBrowser")
-		}
-		l.Bin(path)
-	}
-
-	url, err := l.Context(ctx).Launch()
-	if err != nil {
-		l.Kill()
-		return nil, nil, fmt.Errorf("browser: start browser: %w", err)
-	}
-	browser := rod.New().ControlURL(url).NoDefaultDevice().Logger(rodDiscardLogger{})
-	if err := browser.Connect(); err != nil {
-		l.Kill()
-		return nil, nil, fmt.Errorf("browser: connect browser: %w", err)
-	}
-	return browser, l, nil
 }
 
 // NewPage opens a page in this context.
@@ -153,17 +61,20 @@ func (c *Context) NewPage(ctx context.Context) (*Page, error) {
 		return nil, ErrClosed
 	}
 	c.mu.Unlock()
-
-	rodPage, err := c.browser.Context(ctx).Page(proto.TargetCreateTarget{})
-	if err != nil {
-		return nil, fmt.Errorf("browser: create page: %w", err)
+	if c.session == nil || c.session.isClosed() {
+		return nil, ErrClosed
 	}
-	page := &Page{page: rodPage, owner: c}
+
+	rodPage, err := c.session.newPage(ctx)
+	if err != nil {
+		return nil, err
+	}
+	page := &Page{page: rodPage, owner: c, session: c.session}
 
 	c.mu.Lock()
-	if c.closed {
+	if c.closed || c.session.isClosed() {
 		c.mu.Unlock()
-		_ = rodPage.Close()
+		_ = page.Close()
 		return nil, ErrClosed
 	}
 	if c.pages == nil {
@@ -174,8 +85,9 @@ func (c *Context) NewPage(ctx context.Context) (*Page, error) {
 	return page, nil
 }
 
-// Close disposes the Context, its Pages, and its browser process. Persistent
-// profiles are kept on disk; ephemeral profiles are removed. It is idempotent.
+// Close disposes the Context lease, its Pages, and releases the browser
+// session. Persistent Profiles remain in the Manager pool; ephemeral Profiles
+// close immediately. It is idempotent.
 func (c *Context) Close() error {
 	c.closeOnce.Do(func() {
 		c.mu.Lock()
@@ -187,60 +99,24 @@ func (c *Context) Close() error {
 		c.pages = nil
 		c.mu.Unlock()
 
-		for _, page := range pages {
-			page.markClosed()
-		}
 		var errs []error
-		if err := c.closeBrowser(); err != nil {
-			errs = append(errs, err)
-		}
-		if c.ephemeral {
-			if err := os.RemoveAll(c.profileDir); err != nil {
-				errs = append(errs, fmt.Errorf("browser: remove temporary profile: %w", err))
+		for _, page := range pages {
+			if err := page.Close(); err != nil && !errors.Is(err, ErrClosed) {
+				errs = append(errs, err)
 			}
 		}
-		if c.profileName != "" {
-			c.manager.releaseProfile(c.profileName)
+		if c.session != nil {
+			c.manager.releaseSession(c.session)
 		}
-		c.worker.removeContext(c)
+		if c.worker != nil {
+			c.worker.removeContext(c)
+		}
 		if c.logger != nil {
 			c.logger.Debug("browser: context closed")
 		}
 		c.closeErr = errors.Join(errs...)
 	})
 	return c.closeErr
-}
-
-func (c *Context) closeBrowser() error {
-	if c.browser == nil {
-		return nil
-	}
-	closeCtx, cancel := context.WithTimeout(context.Background(), closeBrowserTimeout)
-	defer cancel()
-
-	err := c.browser.Context(closeCtx).Close()
-	if c.launcher != nil {
-		// Cleanup waits for the browser process and removes its user data dir.
-		// For persistent profiles, clear the flag first so Cleanup only waits.
-		if !c.ephemeral {
-			c.launcher.UserDataDir("")
-		}
-		done := make(chan struct{})
-		go func() {
-			c.launcher.Cleanup()
-			close(done)
-		}()
-		select {
-		case <-done:
-		case <-time.After(closeBrowserTimeout):
-			c.launcher.Kill()
-			<-done
-		}
-	}
-	if err != nil {
-		return fmt.Errorf("browser: close browser: %w", err)
-	}
-	return nil
 }
 
 func (c *Context) removePage(page *Page) {
@@ -253,6 +129,14 @@ func (c *Context) removePage(page *Page) {
 
 func (c *Context) isClosed() bool {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.closed
+	closed := c.closed
+	c.mu.Unlock()
+	return closed || c.session == nil || c.session.isClosed()
+}
+
+func (c *Context) String() string {
+	if c.session != nil && c.session.profileName != "" {
+		return fmt.Sprintf("browser.Context(profile=%q)", c.session.profileName)
+	}
+	return "browser.Context(ephemeral)"
 }

@@ -1,0 +1,266 @@
+package browser
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"github.com/go-rod/rod"
+	"github.com/go-rod/rod/lib/launcher"
+	"github.com/go-rod/rod/lib/proto"
+)
+
+// browserSession is a long-lived browser process owned by the Manager. Public
+// Contexts are leases on a session; persistent Profile sessions are shared and
+// reused until idle timeout or Manager.Close.
+type browserSession struct {
+	manager *Manager
+
+	browser  *rod.Browser
+	launcher *launcher.Launcher
+
+	profileDir  string
+	profileName string
+	ephemeral   bool
+
+	mu         sync.Mutex
+	refs       int
+	idleTimer  *time.Timer
+	closed     bool
+	pagePool   []*rod.Page
+	downloadMu sync.Mutex
+
+	closeOnce sync.Once
+	closeErr  error
+}
+
+type rodDiscardLogger struct{}
+
+func (rodDiscardLogger) Println(...any) {}
+
+func (m *Manager) startSession(ctx context.Context, profile string) (*browserSession, error) {
+	if profile != "" && !validProfileName(profile) {
+		return nil, fmt.Errorf("%w: %q", ErrInvalidProfile, profile)
+	}
+
+	var profileDir, profileName string
+	ephemeral := false
+	if profile == "" {
+		dir, err := os.MkdirTemp(m.rootDir, "context-")
+		if err != nil {
+			return nil, fmt.Errorf("browser: create temporary context directory: %w", err)
+		}
+		profileDir = dir
+		ephemeral = true
+	} else {
+		profileName = profile
+		profileDir = filepath.Join(m.rootDir, "profiles", profile)
+		if err := os.MkdirAll(profileDir, 0o700); err != nil {
+			return nil, fmt.Errorf("browser: create profile directory: %w", err)
+		}
+	}
+
+	browser, l, err := startBrowser(ctx, m, profileDir)
+	if err != nil {
+		if ephemeral {
+			_ = os.RemoveAll(profileDir)
+		}
+		return nil, err
+	}
+	return &browserSession{
+		manager:     m,
+		browser:     browser,
+		launcher:    l,
+		profileDir:  profileDir,
+		profileName: profileName,
+		ephemeral:   ephemeral,
+	}, nil
+}
+
+func startBrowser(ctx context.Context, manager *Manager, profileDir string) (*rod.Browser, *launcher.Launcher, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	l := launcher.New().
+		UserDataDir(profileDir).
+		Headless(manager.opts.Headless).
+		NoSandbox(manager.opts.NoSandbox).
+		Logger(io.Discard)
+
+	switch {
+	case manager.executablePath != "":
+		l.Bin(manager.executablePath)
+	case !manager.opts.AutoDownloadBrowser:
+		path, ok := launcher.LookPath()
+		if !ok {
+			return nil, nil, errors.New("browser: Chrome/Chromium not found; set ExecutablePath or LIONGO_BROWSER_PATH, or enable AutoDownloadBrowser")
+		}
+		l.Bin(path)
+	}
+
+	url, err := l.Context(ctx).Launch()
+	if err != nil {
+		l.Kill()
+		return nil, nil, fmt.Errorf("browser: start browser: %w", err)
+	}
+	browser := rod.New().ControlURL(url).NoDefaultDevice().Logger(rodDiscardLogger{})
+	if err := browser.Connect(); err != nil {
+		l.Kill()
+		return nil, nil, fmt.Errorf("browser: connect browser: %w", err)
+	}
+	return browser, l, nil
+}
+
+func (s *browserSession) isClosed() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closed
+}
+
+func (s *browserSession) healthy() bool {
+	if s.browser == nil || s.isClosed() {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err := s.browser.Context(ctx).Version()
+	return err == nil
+}
+
+func (s *browserSession) newPage(ctx context.Context) (*rod.Page, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil, ErrClosed
+	}
+	if n := len(s.pagePool); n > 0 {
+		page := s.pagePool[n-1]
+		s.pagePool = s.pagePool[:n-1]
+		s.mu.Unlock()
+		return page, nil
+	}
+	s.mu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	// Create the Page against the long-lived browser context. Operations on the
+	// Page use a per-call context, so canceling one Run must not invalidate a
+	// pooled Page or the session's browser.
+	page, err := s.browser.Page(proto.TargetCreateTarget{})
+	if err != nil {
+		return nil, fmt.Errorf("browser: create page: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		_ = page.Close()
+		return nil, err
+	}
+	if s.isClosed() {
+		_ = page.Close()
+		return nil, ErrClosed
+	}
+	return page, nil
+}
+
+func (s *browserSession) releasePage(page *rod.Page) {
+	if page == nil {
+		return
+	}
+	if s.isClosed() {
+		_ = page.Close()
+		return
+	}
+	resetCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	err := page.Context(resetCtx).Navigate("about:blank")
+	if err == nil {
+		err = page.Context(resetCtx).WaitLoad()
+	}
+	cancel()
+	if err != nil {
+		_ = page.Close()
+		return
+	}
+
+	s.mu.Lock()
+	if !s.closed && len(s.pagePool) < s.manager.pagePoolSize {
+		s.pagePool = append(s.pagePool, page)
+		s.mu.Unlock()
+		return
+	}
+	s.mu.Unlock()
+	_ = page.Close()
+}
+
+func (s *browserSession) close() error {
+	s.closeOnce.Do(func() {
+		s.mu.Lock()
+		s.closed = true
+		pages := s.pagePool
+		s.pagePool = nil
+		if s.idleTimer != nil {
+			s.idleTimer.Stop()
+			s.idleTimer = nil
+		}
+		s.mu.Unlock()
+
+		var errs []error
+		for _, page := range pages {
+			if err := page.Close(); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		if err := s.closeBrowser(); err != nil {
+			errs = append(errs, err)
+		}
+		if s.ephemeral {
+			if err := os.RemoveAll(s.profileDir); err != nil {
+				errs = append(errs, fmt.Errorf("browser: remove temporary profile: %w", err))
+			}
+		}
+		s.closeErr = errors.Join(errs...)
+	})
+	return s.closeErr
+}
+
+func (s *browserSession) closeBrowser() error {
+	if s.browser == nil {
+		return nil
+	}
+	closeCtx, cancel := context.WithTimeout(context.Background(), closeBrowserTimeout)
+	defer cancel()
+
+	err := s.browser.Context(closeCtx).Close()
+	if s.launcher != nil {
+		// Cleanup waits for the browser process and removes its user data dir.
+		// For persistent profiles, clear the flag first so Cleanup only waits.
+		if !s.ephemeral {
+			s.launcher.UserDataDir("")
+		}
+		done := make(chan struct{})
+		go func() {
+			s.launcher.Cleanup()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(closeBrowserTimeout):
+			s.launcher.Kill()
+			<-done
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("browser: close browser: %w", err)
+	}
+	return nil
+}

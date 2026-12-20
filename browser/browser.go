@@ -14,7 +14,11 @@ var (
 	ErrClosed         = errors.New("browser: closed")
 	ErrInvalidInput   = errors.New("browser: invalid input")
 	ErrInvalidProfile = errors.New("browser: invalid profile")
-	ErrProfileInUse   = errors.New("browser: profile in use")
+	// ErrProfileInUse is retained for compatibility. Persistent Profile
+	// sessions are shared by the Manager; new code should not depend on it.
+	ErrProfileInUse    = errors.New("browser: profile in use")
+	ErrAccountNotFound = errors.New("browser: account not found")
+	ErrAccountExists   = errors.New("browser: account already exists")
 )
 
 const (

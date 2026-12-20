@@ -320,6 +320,145 @@ func TestContextAllowsNewPageAfterClosingLastPage(t *testing.T) {
 	}
 }
 
+func TestManagerEvictsIdleSession(t *testing.T) {
+	chrome := testChromePath(t)
+	manager, err := NewManager(ManagerOptions{
+		ExecutablePath: chrome,
+		UserDataRoot:   t.TempDir(),
+		Headless:       true,
+		MaxWorkers:     1,
+		IdleTimeout:    150 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer manager.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	worker, err := manager.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("Acquire: %v", err)
+	}
+	defer manager.Release(worker)
+
+	browserCtx, err := worker.NewContext(ctx, ContextOptions{Profile: "idle-profile"})
+	if err != nil {
+		t.Fatalf("NewContext: %v", err)
+	}
+	session := browserCtx.session
+	if err := browserCtx.Close(); err != nil {
+		t.Fatalf("Context.Close: %v", err)
+	}
+
+	manager.sessionsMu.Lock()
+	_, retained := manager.sessions["idle-profile"]
+	manager.sessionsMu.Unlock()
+	if !retained {
+		t.Fatal("idle session disappeared immediately instead of being retained until idle timeout")
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if session.isClosed() {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !session.isClosed() {
+		t.Fatal("idle session was not evicted")
+	}
+	manager.sessionsMu.Lock()
+	_, retained = manager.sessions["idle-profile"]
+	manager.sessionsMu.Unlock()
+	if retained {
+		t.Fatal("evicted session still present in Manager pool")
+	}
+}
+
+func TestPagePoolReusesPages(t *testing.T) {
+	chrome := testChromePath(t)
+	manager := newSmokeManager(t, chrome)
+	server := newSmokeServer(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	worker, err := manager.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("Acquire: %v", err)
+	}
+	defer manager.Release(worker)
+	browserCtx, err := worker.NewContext(ctx, ContextOptions{})
+	if err != nil {
+		t.Fatalf("NewContext: %v", err)
+	}
+	defer browserCtx.Close()
+
+	first, err := browserCtx.NewPage(ctx)
+	if err != nil {
+		t.Fatalf("first NewPage: %v", err)
+	}
+	if err := first.Navigate(ctx, server.URL+"/"); err != nil {
+		t.Fatalf("first Navigate: %v", err)
+	}
+	rodPage := first.page
+	if err := first.Close(); err != nil {
+		t.Fatalf("first Close: %v", err)
+	}
+	second, err := browserCtx.NewPage(ctx)
+	if err != nil {
+		t.Fatalf("second NewPage: %v", err)
+	}
+	if second.page != rodPage {
+		t.Fatal("closed page was not returned to the session page pool")
+	}
+	if err := second.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+}
+
+func TestManagerRestartsCrashedSession(t *testing.T) {
+	chrome := testChromePath(t)
+	manager := newSmokeManager(t, chrome)
+	server := newSmokeServer(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	worker, err := manager.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("Acquire: %v", err)
+	}
+	defer manager.Release(worker)
+
+	first, err := worker.NewContext(ctx, ContextOptions{Profile: "crash-profile"})
+	if err != nil {
+		t.Fatalf("first NewContext: %v", err)
+	}
+	firstSession := first.session
+	// Simulate a browser crash/lost connection.
+	_ = firstSession.browser.Close()
+	_ = first.Close()
+
+	second, err := worker.NewContext(ctx, ContextOptions{Profile: "crash-profile"})
+	if err != nil {
+		t.Fatalf("NewContext after crash: %v", err)
+	}
+	defer second.Close()
+	if second.session == firstSession {
+		t.Fatal("Manager reused the crashed session instead of restarting it")
+	}
+	page, err := second.NewPage(ctx)
+	if err != nil {
+		t.Fatalf("NewPage after restart: %v", err)
+	}
+	if err := page.Navigate(ctx, server.URL+"/"); err != nil {
+		t.Fatalf("Navigate after restart: %v", err)
+	}
+	if err := page.Close(); err != nil {
+		t.Fatalf("Close page after restart: %v", err)
+	}
+}
+
 func TestContextPersistentProfile(t *testing.T) {
 	chrome := testChromePath(t)
 	manager := newSmokeManager(t, chrome)
@@ -350,16 +489,12 @@ func TestContextPersistentProfile(t *testing.T) {
 		t.Fatalf("set localStorage: %v", err)
 	}
 
-	if _, err := worker.NewContext(ctx, ContextOptions{Profile: "smoke-profile"}); !errors.Is(err, ErrProfileInUse) {
-		t.Fatalf("concurrent same-profile NewContext error = %v, want ErrProfileInUse", err)
-	}
-	if err := context1.Close(); err != nil {
-		t.Fatalf("first Close: %v", err)
-	}
-
 	context2, err := worker.NewContext(ctx, ContextOptions{Profile: "smoke-profile"})
 	if err != nil {
-		t.Fatalf("second NewContext: %v", err)
+		t.Fatalf("second same-profile NewContext: %v", err)
+	}
+	if context1.session != context2.session {
+		t.Fatal("same-profile contexts did not share the browser session")
 	}
 	page2, err := context2.NewPage(ctx)
 	if err != nil {
@@ -377,5 +512,30 @@ func TestContextPersistentProfile(t *testing.T) {
 	}
 	if err := context2.Close(); err != nil {
 		t.Fatalf("second Close: %v", err)
+	}
+	if err := context1.Close(); err != nil {
+		t.Fatalf("first Close: %v", err)
+	}
+
+	context3, err := worker.NewContext(ctx, ContextOptions{Profile: "smoke-profile"})
+	if err != nil {
+		t.Fatalf("third NewContext: %v", err)
+	}
+	page3, err := context3.NewPage(ctx)
+	if err != nil {
+		t.Fatalf("third NewPage: %v", err)
+	}
+	if err := page3.Navigate(ctx, targetURL); err != nil {
+		t.Fatalf("third Navigate: %v", err)
+	}
+	value, err = page3.Eval(ctx, "localStorage.getItem('liongo')")
+	if err != nil {
+		t.Fatalf("get localStorage after reopen: %v", err)
+	}
+	if value != "persisted" {
+		t.Fatalf("reopened persistent profile value = %v, want persisted", value)
+	}
+	if err := context3.Close(); err != nil {
+		t.Fatalf("third Close: %v", err)
 	}
 }

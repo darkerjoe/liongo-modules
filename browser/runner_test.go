@@ -499,7 +499,7 @@ func TestRunnerReusesPersistentContext(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	var first *Context
+	var first *browserSession
 	for i := 0; i < 2; i++ {
 		result, err := runner.Run(ctx, wf.name, json.RawMessage(`{}`), RunOptions{Profile: "persistent"})
 		if err != nil {
@@ -508,24 +508,17 @@ func TestRunnerReusesPersistentContext(t *testing.T) {
 		if result.Status != workflow.StatusSucceeded {
 			t.Fatalf("Run %d status = %q, error = %q", i+1, result.Status, result.Error)
 		}
-		runner.sessionMu.Lock()
-		current := runner.contexts["persistent"]
-		runner.sessionMu.Unlock()
+		manager.sessionsMu.Lock()
+		current := manager.sessions["persistent"]
+		manager.sessionsMu.Unlock()
 		if current == nil {
-			t.Fatal("persistent context was not cached")
+			t.Fatal("persistent browser session was not retained by the Manager")
 		}
 		if i == 0 {
 			first = current
 		} else if current != first {
-			t.Fatal("second Run did not reuse the persistent context")
+			t.Fatal("second Run did not reuse the persistent browser session")
 		}
-	}
-
-	runner.sessionMu.Lock()
-	contexts := len(runner.contexts)
-	runner.sessionMu.Unlock()
-	if contexts != 1 {
-		t.Fatalf("cached contexts = %d, want 1", contexts)
 	}
 }
 
@@ -599,11 +592,11 @@ func TestRunnerConcurrentPersistentRuns(t *testing.T) {
 		t.Fatalf("concurrent Run: %v", err)
 	}
 
-	runner.sessionMu.Lock()
-	contexts := len(runner.contexts)
-	runner.sessionMu.Unlock()
-	if contexts != 1 {
-		t.Fatalf("cached contexts = %d, want 1", contexts)
+	manager.sessionsMu.Lock()
+	sessions := len(manager.sessions)
+	manager.sessionsMu.Unlock()
+	if sessions != 1 {
+		t.Fatalf("pooled sessions = %d, want 1", sessions)
 	}
 }
 

@@ -16,12 +16,35 @@ import (
 
 // Page is a browser page/tab. It implements the Workflow SPI page port.
 type Page struct {
-	page  *rod.Page
-	owner *Context
+	page    *rod.Page
+	owner   *Context
+	session *browserSession
 
 	closed    atomic.Bool
 	closeOnce sync.Once
 	closeErr  error
+
+	cleanupMu sync.Mutex
+	cleanups  []func()
+}
+
+func (p *Page) addCleanup(fn func()) {
+	if fn == nil {
+		return
+	}
+	p.cleanupMu.Lock()
+	p.cleanups = append(p.cleanups, fn)
+	p.cleanupMu.Unlock()
+}
+
+func (p *Page) runCleanups() {
+	p.cleanupMu.Lock()
+	cleanups := p.cleanups
+	p.cleanups = nil
+	p.cleanupMu.Unlock()
+	for _, fn := range cleanups {
+		fn()
+	}
 }
 
 func operationContext(ctx context.Context) (context.Context, context.CancelFunc) {
@@ -210,10 +233,15 @@ func (p *Page) Close() error {
 		if p.closed.Swap(true) {
 			return
 		}
-		p.closeErr = p.page.Timeout(closeBrowserTimeout).Close()
+		p.runCleanups()
 		if p.owner != nil {
 			p.owner.removePage(p)
 		}
+		if p.session != nil {
+			p.session.releasePage(p.page)
+			return
+		}
+		p.closeErr = p.page.Timeout(closeBrowserTimeout).Close()
 	})
 	return p.closeErr
 }

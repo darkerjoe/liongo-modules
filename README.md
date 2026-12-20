@@ -16,6 +16,7 @@ browser    基于 Rod v0.116.2 的 Manager/Worker/Context/Page 运行时与冒�
            v0.1.1：x/text 依赖升级；参考 Workflow 仅允许 http/https
            v0.1.2：Runner Profile 早校验；Upload 拒绝目录
            v0.2.0：Rod 驱动；持久 Profile 跨 Run 复用；AutoDownloadBrowser；Runner.Close
+           v0.3.0：Manager 会话池/空闲回收/健康检查、Page 池、扩展 Page 能力、检查点、AccountManager
 browser/workflow   Workflow SPI 类型与 Registry；Runner 与 Schema 校验
 browser/reference  参考 Workflow（reference.page-info）
 ```
@@ -24,7 +25,7 @@ identity 密码哈希使用标准库 PBKDF2-HMAC-SHA256（600,000 次迭代、16
 
 browser 运行时每个 Context 拥有独立 Chrome 进程与 user data dir；`Profile` 非空时使用持久目录，空时为临时目录。`Headless=false` 为可见窗口，`true` 为 headless；`NoSandbox` 默认关闭；支持 `ExecutablePath`、`LIONGO_BROWSER_PATH`、系统浏览器查找和显式 `AutoDownloadBrowser`。详见生态文档 ADR-0011、ADR-0015 与 `design/browser-api.md`。
 
-Runner 使用 `browser.Runner`，按需准备 Worker/Context，并用 JSON Schema 校验 Workflow 输入；持久 Profile 的 Context 跨 Run 复用，每 Run 创建并关闭 Page；Runner.Close 释放缓存。参考 Workflow 位于 `browser/reference`（`reference.page-info`）。详见生态文档 ADR-0012、ADR-0015 与 `design/workflow-spi.md`。
+browser v0.3.0 的 Manager 持有持久 Profile 浏览器会话池、Page 池、空闲回收与健康检查；Runner 每 Run 租用 Context。Workflow SPI 扩展了键盘、Frame/Shadow、DropFiles、Cookie/Storage、下载、网络观察/拦截、检查点；AccountManager 提供账号级串行化。参考 Workflow 位于 `browser/reference`（`reference.page-info`）。详见 ADR-0012、ADR-0015、ADR-0016 与 `design/`。
 
 ## 设计与约束
 
@@ -93,6 +94,7 @@ browser/v0.1.0
 browser/v0.1.1  安全补丁：x/text 依赖升级、参考 Workflow 仅允许 http/https
 browser/v0.1.2  代码复审修复：Runner Profile 早校验、Upload 拒绝目录
 browser/v0.2.0  Rod 驱动、持久 Profile 会话复用、AutoDownloadBrowser、Runner.Close
+browser/v0.3.0  会话池/空闲回收/健康检查、Page 池、扩展 Page 能力、检查点、AccountManager
 ```
 
 ## 目录
