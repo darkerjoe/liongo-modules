@@ -43,7 +43,7 @@ Workflow SPI 只依赖标准库
 
 ## 本地开发
 
-框架基线是 `v8.0.4`，但它的模块路径没有 `/v8`，不能被 Go module 直接 `require`（见生态文档 ADR-0008）。因此当前模块 `go.mod` 使用占位版本，并由本地 `go.work` 解析框架目录；**模块暂不创建 tag、不宣称可发布**。
+框架基线是 `v8.0.5`，模块坐标为 `github.com/darkerjoe/liongo/v8`；identity 通过该坐标 require 框架。本地联调仍可用 `go.work`，模块发布按各自版本策略执行（见生态文档 ADR-0008）。
 
 本地 `go.work` 放在 `C:\eco-workspace\go.work`，不提交：
 
