@@ -31,6 +31,8 @@ design/browser-api.md    browser v0 接口
 design/workflow-spi.md   Workflow SPI v0
 ```
 
+框架文档位于 `C:\doc-workspace\liongo`；本轮与框架 v8.0.6 的对齐记录见 `design/framework-alignment.md`。
+
 核心约束：
 
 ```text
@@ -43,7 +45,7 @@ Workflow SPI 只依赖标准库
 
 ## 本地开发
 
-框架基线是 `v8.0.6`，模块坐标为 `github.com/darkerjoe/liongo/v8`；identity 通过该坐标 require 框架。本地联调仍可用 `go.work`，模块发布按各自版本策略执行（见生态文档 ADR-0008）。
+框架基线是 `v8.0.6`，模块坐标为 `github.com/darkerjoe/liongo/v8`；identity 通过该坐标 require 框架，并已提交 `go.sum`。本地联调仍可用 `go.work`，模块发布按各自版本策略执行（见生态文档 ADR-0008）。
 
 本地 `go.work` 放在 `C:\eco-workspace\go.work`，不提交：
 
@@ -69,6 +71,7 @@ go test ./...
 ```text
 identity/
   go.mod
+  go.sum
   identity.go
   password.go
   identity_test.go
