@@ -16,7 +16,7 @@ import (
 	"slices"
 	"time"
 
-	"github.com/darkerjoe/liongo/core"
+	"github.com/darkerjoe/liongo/v8/core"
 )
 
 // UserStatus is the state of an identity record.
