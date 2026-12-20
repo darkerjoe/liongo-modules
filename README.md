@@ -60,7 +60,7 @@ go 1.26.0
 use (
 	./liongo-modules/identity
 	./liongo-modules/browser
-	C:/lg-workspace/liongo
+	../lg-workspace/liongo
 )
 ```
 
