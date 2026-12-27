@@ -5,6 +5,12 @@
 - 文档迁入团队文档中心 `C:\doc-workspace\liongo-modules`
 - `identity` 框架依赖对齐调整（未发布）
 
+## identity/v0.1.2 - 2026-12-27
+
+### Changed
+
+- 框架依赖基线升级到 `github.com/darkerjoe/liongo v0.40.2`。
+
 ## identity/v0.1.1 - 2026-12-21
 
 ### Security
