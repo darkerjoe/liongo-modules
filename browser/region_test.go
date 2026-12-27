@@ -150,6 +150,43 @@ func TestInterceptRequestsContinue(t *testing.T) {
 	stop()
 }
 
+func TestInterceptRequestsFailurePaths(t *testing.T) {
+	for _, mode := range []string{"abort", "interceptor-error", "fulfill-missing-response"} {
+		t.Run(mode, func(t *testing.T) {
+			server := newFeatureServer(t)
+			_, _, page := newFeaturePage(t)
+			ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+			defer cancel()
+			var calls atomic.Int32
+			stop, err := page.InterceptRequests(ctx, "*api*", func(_ context.Context, _ workflow.NetworkRequest) (workflow.NetworkDecision, error) {
+				calls.Add(1)
+				switch mode {
+				case "abort":
+					return workflow.NetworkDecision{Action: workflow.NetworkAbort}, nil
+				case "interceptor-error":
+					return workflow.NetworkDecision{}, errors.New("interceptor failure")
+				default:
+					return workflow.NetworkDecision{Action: workflow.NetworkFulfill}, nil
+				}
+			})
+			if err != nil {
+				t.Fatalf("InterceptRequests: %v", err)
+			}
+			defer stop()
+			if err := page.Navigate(ctx, server.URL+"/net-page"); err != nil {
+				t.Fatalf("Navigate: %v", err)
+			}
+			deadline := time.Now().Add(5 * time.Second)
+			for calls.Load() == 0 && time.Now().Before(deadline) {
+				time.Sleep(20 * time.Millisecond)
+			}
+			if calls.Load() == 0 {
+				t.Fatal("interceptor was not called")
+			}
+		})
+	}
+}
+
 func TestContextAndSupportingHelpers(t *testing.T) {
 	ctx := context.Background()
 	c := &Context{}
