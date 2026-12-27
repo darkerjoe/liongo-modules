@@ -450,6 +450,15 @@ func TestManagerRestartsCrashedSession(t *testing.T) {
 	_ = firstSession.browser.Close()
 	_ = first.Close()
 
+	// Browser shutdown is asynchronous; wait until the manager can observe it.
+	deadline := time.Now().Add(5 * time.Second)
+	for firstSession.healthy() && time.Now().Before(deadline) {
+		time.Sleep(50 * time.Millisecond)
+	}
+	if firstSession.healthy() {
+		t.Fatal("crashed session still reported healthy")
+	}
+
 	second, err := worker.NewContext(ctx, ContextOptions{Profile: "crash-profile"})
 	if err != nil {
 		t.Fatalf("NewContext after crash: %v", err)

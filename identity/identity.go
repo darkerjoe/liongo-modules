@@ -49,7 +49,7 @@ var (
 
 // dummyPasswordHash is a valid PBKDF2 hash used to keep authentication work
 // comparable when a user record is absent or has no password hash.
-const dummyPasswordHash = "pbkdf2-sha256$600000$McBM83HP+ECOJNUzLVo5hA$1XDn2cT0aaravDUqY6laxfGceln9lHMvcQx5I9w8Xdo"
+const dummyPasswordHash = "pbkdf2-sha256$600000$McBM83HP+ECOJNUzLVo5hA$1XDn2cT0aaravDUqY6laxfGceln9lHMvcQx5I9w8Xdo" // #nosec G101 -- fixed dummy hash for constant-time comparison
 
 func verifyDummyPassword(password string) {
 	if password == "" {

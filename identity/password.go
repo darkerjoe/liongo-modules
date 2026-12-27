@@ -23,7 +23,7 @@ import (
 )
 
 const (
-	passwordHashAlgorithm     = "pbkdf2-sha256"
+	passwordHashAlgorithm     = "pbkdf2-sha256" // #nosec G101 -- algorithm identifier, not a credential
 	defaultPasswordIterations = 600_000
 	maxPasswordIterations     = 10_000_000
 	passwordSaltLength        = 16
