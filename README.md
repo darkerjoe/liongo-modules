@@ -31,7 +31,7 @@ C:\doc-workspace\liongo-modules\docs\operations.md
 ## 版本
 
 版本变更见 `CHANGELOG.md`；历史通过 Git 和 ADR 追踪。
-当前框架主线为 `github.com/darkerjoe/liongo v0.40.2`；模块发布 tag 与当前框架基线的对齐状态以团队文档中的兼容矩阵/评估记录为准。
+当前框架主线为 `github.com/darkerjoe/liongo v0.40.2`；identity v0.1.2 已依赖该基线，browser v0.3.0 不直接依赖框架。
 
 ## 约束
 
