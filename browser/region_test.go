@@ -1,0 +1,142 @@
+// +----------------------------------------------------------------------
+// | darkerjoe [ TheNightGaveMeBlackEyes,ButIUseThemToSearchForLight ]
+// +----------------------------------------------------------------------
+// | Copyright (c) 2026 darkerjoe
+// +----------------------------------------------------------------------
+// | Licensed ( MIT )
+// +----------------------------------------------------------------------
+// | Author: darkerjoe <xujoehall@gmail.com> | <gzxuchao@163.com>
+// +----------------------------------------------------------------------
+// | Description: browser/region_test
+// +----------------------------------------------------------------------
+package browser
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+func TestRegionOperations(t *testing.T) {
+	chrome := testChromePath(t)
+	manager := newSmokeManager(t, chrome)
+	defer manager.Close()
+	server := newSmokeServer(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	worker, err := manager.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("Acquire: %v", err)
+	}
+	defer manager.Release(worker)
+	browserCtx, err := worker.NewContext(ctx, ContextOptions{})
+	if err != nil {
+		t.Fatalf("NewContext: %v", err)
+	}
+	defer browserCtx.Close()
+	page, err := browserCtx.NewPage(ctx)
+	if err != nil {
+		t.Fatalf("NewPage: %v", err)
+	}
+	if err := page.Navigate(ctx, server.URL+"/"); err != nil {
+		t.Fatalf("Navigate: %v", err)
+	}
+	region := &region{page: page}
+
+	if err := region.WaitVisible(ctx, "#title", 5*time.Second); err != nil {
+		t.Fatalf("WaitVisible: %v", err)
+	}
+	if err := region.Type(ctx, "#name", "typed"); err != nil {
+		t.Fatalf("Type: %v", err)
+	}
+	if err := region.Press(ctx, "#name", "Tab"); err != nil {
+		t.Fatalf("Press: %v", err)
+	}
+	if err := region.Fill(ctx, "#name", "filled"); err != nil {
+		t.Fatalf("Fill: %v", err)
+	}
+	if err := region.Click(ctx, "#go"); err != nil {
+		t.Fatalf("Click: %v", err)
+	}
+	value, err := region.Eval(ctx, "document.getElementById('result').textContent")
+	if err != nil || value != "filled" {
+		t.Fatalf("Eval result = %v, err = %v", value, err)
+	}
+	html, err := region.HTML(ctx)
+	if err != nil || html == "" {
+		t.Fatalf("HTML = %q, err = %v", html, err)
+	}
+	png, err := region.Screenshot(ctx)
+	if err != nil || len(png) == 0 {
+		t.Fatalf("Screenshot len=%d err=%v", len(png), err)
+	}
+	upload := filepath.Join(t.TempDir(), "upload.txt")
+	if err := os.WriteFile(upload, []byte("upload"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	if err := region.Upload(ctx, "#file", []string{upload}); err != nil {
+		t.Fatalf("Upload: %v", err)
+	}
+	if err := region.DropFiles(ctx, "#title", []string{upload}); err != nil {
+		t.Fatalf("DropFiles: %v", err)
+	}
+}
+
+func TestContextAndSupportingHelpers(t *testing.T) {
+	ctx := context.Background()
+	c := &Context{}
+	if !c.isClosed() || c.String() != "browser.Context(ephemeral)" {
+		t.Fatalf("unexpected empty context state: closed=%v string=%q", c.isClosed(), c.String())
+	}
+	c.session = &browserSession{profileName: "support-profile"}
+	if c.String() != `browser.Context(profile="support-profile")` {
+		t.Fatalf("profile string = %q", c.String())
+	}
+
+	p := &Page{}
+	p.markClosed()
+	if err := p.operationError(ctx, errors.New("ignored")); !errors.Is(err, ErrClosed) {
+		t.Fatalf("operationError = %v", err)
+	}
+
+	accounts, err := NewAccountManager(&Manager{})
+	if err != nil {
+		t.Fatalf("NewAccountManager: %v", err)
+	}
+	if err := accounts.Close(); err != nil {
+		t.Fatalf("AccountManager.Close: %v", err)
+	}
+	if err := accounts.Register(Account{ID: "a", Profile: "p"}); !errors.Is(err, ErrClosed) {
+		t.Fatalf("Register after close = %v", err)
+	}
+	if _, err := (&AccountSession{}).NewPage(ctx); !errors.Is(err, ErrClosed) {
+		t.Fatalf("nil AccountSession.NewPage = %v", err)
+	}
+
+	store := NewMemoryCheckpointStore()
+	checkpoint := newCheckpointState(store, "support-key", nil)
+	if err := checkpoint.save(ctx, []byte(`{"ok":true}`)); err != nil {
+		t.Fatalf("checkpoint save: %v", err)
+	}
+	if got := checkpoint.checkpoint(); string(got) != `{"ok":true}` {
+		t.Fatalf("checkpoint = %s", got)
+	}
+	if err := checkpoint.delete(ctx); err != nil {
+		t.Fatalf("checkpoint delete: %v", err)
+	}
+	if got := checkpoint.checkpoint(); got != nil {
+		t.Fatalf("checkpoint after delete = %s", got)
+	}
+
+	env := &runEnvironment{logger: nil, checkpoint: checkpoint}
+	if env.Logger() != nil {
+		t.Fatal("Logger should preserve nil")
+	}
+	if env.CheckpointKey() != "support-key" {
+		t.Fatalf("checkpoint key = %q", env.CheckpointKey())
+	}
+}
