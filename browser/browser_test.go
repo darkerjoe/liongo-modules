@@ -333,9 +333,21 @@ func TestContextAllowsNewPageAfterClosingLastPage(t *testing.T) {
 
 func TestManagerEvictsIdleSession(t *testing.T) {
 	chrome := testChromePath(t)
+	root, err := os.MkdirTemp("", "liongo-idle-")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	defer func() {
+		for i := 0; i < 20; i++ {
+			if removeErr := os.RemoveAll(root); removeErr == nil {
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	}()
 	manager, err := NewManager(ManagerOptions{
 		ExecutablePath: chrome,
-		UserDataRoot:   t.TempDir(),
+		UserDataRoot:   root,
 		Headless:       true,
 		MaxWorkers:     1,
 		IdleTimeout:    150 * time.Millisecond,
