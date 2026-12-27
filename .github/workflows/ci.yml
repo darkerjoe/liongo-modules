@@ -13,7 +13,7 @@ jobs:
   browser:
     name: browser module
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -31,13 +31,26 @@ jobs:
       - name: Test
         working-directory: browser
         run: go test ./... -count=1 -timeout 300s
+      - name: Workflow race tests
+        working-directory: browser
+        run: go test -race ./workflow -count=1 -timeout 300s
+      - name: Install security scanners
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+          go install github.com/securego/gosec/v2/cmd/gosec@v2.31.0
+      - name: Vulnerability scan
+        working-directory: browser
+        run: "$(go env GOPATH)/bin/govulncheck" ./...
+      - name: Static security scan
+        working-directory: browser
+        run: "$(go env GOPATH)/bin/gosec" -quiet ./...
 
   identity:
     name: identity module
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     env:
-      LIONGO_REPO_TOKEN: ${{ secrets.LIONGO_REPO_TOKEN }}
+      GOPRIVATE: github.com/darkerjoe/liongo
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -46,33 +59,27 @@ jobs:
       - name: Format check
         working-directory: identity
         run: test -z "$(gofmt -l .)"
-      - name: Check framework access
-        id: framework
-        run: |
-          if [ -n "$LIONGO_REPO_TOKEN" ]; then
-            echo "available=true" >> "$GITHUB_OUTPUT"
-            git config --global url."https://x-access-token:${LIONGO_REPO_TOKEN}@github.com/".insteadOf "https://github.com/"
-          else
-            echo "available=false" >> "$GITHUB_OUTPUT"
-            echo "::warning::LIONGO_REPO_TOKEN is not configured; identity module build/test is skipped."
-          fi
       - name: Build
-        if: steps.framework.outputs.available == 'true'
         working-directory: identity
-        env:
-          GOPRIVATE: github.com/darkerjoe/liongo
         run: |
           go mod download
           go build ./...
       - name: Vet
-        if: steps.framework.outputs.available == 'true'
         working-directory: identity
-        env:
-          GOPRIVATE: github.com/darkerjoe/liongo
         run: go vet ./...
       - name: Test
-        if: steps.framework.outputs.available == 'true'
         working-directory: identity
-        env:
-          GOPRIVATE: github.com/darkerjoe/liongo
         run: go test ./... -count=1 -timeout 300s
+      - name: Race tests
+        working-directory: identity
+        run: go test -race ./... -count=1 -timeout 300s
+      - name: Install security scanners
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+          go install github.com/securego/gosec/v2/cmd/gosec@v2.31.0
+      - name: Vulnerability scan
+        working-directory: identity
+        run: "$(go env GOPATH)/bin/govulncheck" ./...
+      - name: Static security scan
+        working-directory: identity
+        run: "$(go env GOPATH)/bin/gosec" -quiet ./...
