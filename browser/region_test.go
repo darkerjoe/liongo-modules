@@ -159,6 +159,15 @@ func TestFrameAndShadowRegionRootBranches(t *testing.T) {
 	}
 }
 
+func TestPageEvalError(t *testing.T) {
+	_, _, page := newFeaturePage(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if _, err := page.Eval(ctx, "throw new Error('eval failure')"); err == nil {
+		t.Fatal("Eval should return a JavaScript error")
+	}
+}
+
 func TestInterceptRequestsContinue(t *testing.T) {
 	chrome := testChromePath(t)
 	manager := newSmokeManager(t, chrome)
