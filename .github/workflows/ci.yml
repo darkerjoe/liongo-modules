@@ -19,6 +19,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: '1.26.x'
+          cache-dependency-path: browser/go.sum
       - name: Format check
         working-directory: browser
         run: test -z "$(gofmt -l .)"
@@ -30,7 +31,10 @@ jobs:
         run: go vet ./...
       - name: Test
         working-directory: browser
-        run: go test ./... -count=1 -timeout 300s
+        run: go test ./... -count=1 -timeout 300s -coverprofile=coverage.out
+      - name: Coverage summary
+        working-directory: browser
+        run: go tool cover -func=coverage.out | tail -1
       - name: Workflow race tests
         working-directory: browser
         run: go test -race ./workflow -count=1 -timeout 300s
@@ -56,6 +60,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: '1.26.x'
+          cache-dependency-path: identity/go.sum
       - name: Format check
         working-directory: identity
         run: test -z "$(gofmt -l .)"
@@ -69,7 +74,10 @@ jobs:
         run: go vet ./...
       - name: Test
         working-directory: identity
-        run: go test ./... -count=1 -timeout 300s
+        run: go test ./... -count=1 -timeout 300s -coverprofile=coverage.out
+      - name: Coverage summary
+        working-directory: identity
+        run: go tool cover -func=coverage.out | tail -1
       - name: Race tests
         working-directory: identity
         run: go test -race ./... -count=1 -timeout 300s
