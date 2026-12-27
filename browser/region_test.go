@@ -101,6 +101,64 @@ func TestRegionOperations(t *testing.T) {
 	}
 }
 
+func TestFrameAndShadowRegionRootBranches(t *testing.T) {
+	server := newFeatureServer(t)
+	for _, tc := range []struct {
+		name     string
+		path     string
+		selector string
+		input    string
+		button   string
+		output   string
+	}{
+		{"frame", "/frame", "#fr", "#fi", "#fb", "#fo"},
+		{"shadow", "/shadow", "#host", "#si", "#sb", "#so"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, page := newFeaturePage(t)
+			ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+			defer cancel()
+			if err := page.Navigate(ctx, server.URL+tc.path); err != nil {
+				t.Fatalf("Navigate: %v", err)
+			}
+			var (
+				region workflow.Region
+				err    error
+			)
+			if tc.name == "frame" {
+				region, err = page.Frame(ctx, tc.selector)
+			} else {
+				region, err = page.Shadow(ctx, tc.selector)
+			}
+			if err != nil {
+				t.Fatalf("region: %v", err)
+			}
+			if err := region.Type(ctx, tc.input, "region"); err != nil {
+				t.Fatalf("Type: %v", err)
+			}
+			if err := region.Click(ctx, tc.button); err != nil {
+				t.Fatalf("Click: %v", err)
+			}
+			expression := "document.querySelector('" + tc.output + "').textContent"
+			if tc.name == "shadow" {
+				expression = "this.querySelector('" + tc.output + "').textContent"
+			}
+			value, err := region.Eval(ctx, expression)
+			if err != nil || value != "region" {
+				t.Fatalf("Eval = %v, err = %v", value, err)
+			}
+			if _, err := region.HTML(ctx); err != nil {
+				t.Fatalf("HTML: %v", err)
+			}
+			if tc.name == "frame" {
+				if _, err := region.Screenshot(ctx); err != nil {
+					t.Fatalf("Screenshot: %v", err)
+				}
+			}
+		})
+	}
+}
+
 func TestInterceptRequestsContinue(t *testing.T) {
 	chrome := testChromePath(t)
 	manager := newSmokeManager(t, chrome)
