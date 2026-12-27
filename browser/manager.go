@@ -131,7 +131,7 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 		executablePath = os.Getenv("LIONGO_BROWSER_PATH")
 	}
 	if executablePath != "" {
-		info, err := os.Stat(executablePath)
+		info, err := os.Stat(executablePath) // #nosec G703 -- operator-supplied browser executable path
 		if err != nil {
 			cleanup()
 			return nil, fmt.Errorf("browser: executable path: %w", err)
