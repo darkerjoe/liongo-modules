@@ -84,5 +84,3 @@ func TestRunnerCheckpointAndPageOperationError(t *testing.T) {
 		t.Fatalf("operationError(cancelled) = %v, want %v", err, expected)
 	}
 }
-
-
