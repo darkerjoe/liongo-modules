@@ -16,8 +16,11 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/darkerjoe/liongo-modules/browser/workflow"
 )
 
 func TestRegionOperations(t *testing.T) {
@@ -84,6 +87,67 @@ func TestRegionOperations(t *testing.T) {
 	if err := region.DropFiles(ctx, "#title", []string{upload}); err != nil {
 		t.Fatalf("DropFiles: %v", err)
 	}
+	if _, err := page.Frame(ctx, ""); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("Frame empty selector: %v", err)
+	}
+	if _, err := page.Frame(ctx, "#missing-frame"); err == nil {
+		t.Fatal("Frame missing element should fail")
+	}
+	if _, err := page.Shadow(ctx, ""); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("Shadow empty selector: %v", err)
+	}
+	if _, err := page.Shadow(ctx, "#missing-shadow"); err == nil {
+		t.Fatal("Shadow missing element should fail")
+	}
+}
+
+func TestInterceptRequestsContinue(t *testing.T) {
+	chrome := testChromePath(t)
+	manager := newSmokeManager(t, chrome)
+	defer manager.Close()
+	server := newSmokeServer(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	worker, err := manager.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("Acquire: %v", err)
+	}
+	defer manager.Release(worker)
+	browserCtx, err := worker.NewContext(ctx, ContextOptions{})
+	if err != nil {
+		t.Fatalf("NewContext: %v", err)
+	}
+	defer browserCtx.Close()
+	page, err := browserCtx.NewPage(ctx)
+	if err != nil {
+		t.Fatalf("NewPage: %v", err)
+	}
+	if _, err := page.InterceptRequests(ctx, "*", nil); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("nil interceptor: %v", err)
+	}
+	var calls atomic.Int32
+	stop, err := page.InterceptRequests(ctx, "*", func(_ context.Context, _ workflow.NetworkRequest) (workflow.NetworkDecision, error) {
+		calls.Add(1)
+		return workflow.NetworkDecision{
+			Action:  workflow.NetworkContinue,
+			Request: &workflow.NetworkRequest{Headers: map[string]string{"X-Liongo-Test": "1"}},
+		}, nil
+	})
+	if err != nil {
+		t.Fatalf("InterceptRequests: %v", err)
+	}
+	if err := page.Navigate(ctx, server.URL+"/"); err != nil {
+		t.Fatalf("Navigate: %v", err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for calls.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if calls.Load() == 0 {
+		t.Fatal("interceptor was not called")
+	}
+	stop()
 }
 
 func TestContextAndSupportingHelpers(t *testing.T) {
