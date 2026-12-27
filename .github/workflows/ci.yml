@@ -39,9 +39,9 @@ jobs:
         working-directory: browser
         run: |
           total=$(go tool cover -func=coverage.out | awk '/^total:/ {gsub("%","",$3); print $3}')
-          echo "browser coverage: ${total}% (floor 70%, target 85%)"
+          echo "browser coverage: ${total}% (floor 85%)"
           if [ -z "$total" ]; then exit 1; fi
-          if awk "BEGIN {exit !($total < 70)}"; then exit 1; fi
+          if awk "BEGIN {exit !($total < 85)}"; then exit 1; fi
       - name: Workflow race tests
         working-directory: browser
         run: go test -race ./workflow -count=1 -timeout 300s
