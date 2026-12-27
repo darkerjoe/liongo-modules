@@ -144,6 +144,10 @@ func TestSemverValidation(t *testing.T) {
 		{"01.2.3", false},
 		{"1.2.3-", false},
 		{"1.2.3-01", false},
+		{"1.2.3-a_b", false},
+		{"1.2.3+a_b", false},
+		{"1.2.3-a..b", false},
+		{"1.2.3+a..b", false},
 		{"v1.2.3", false},
 		{"1.2.3+", false},
 	}

@@ -168,6 +168,16 @@ func TestPageEvalError(t *testing.T) {
 	}
 }
 
+func TestValidProfileName(t *testing.T) {
+	for _, name := range []string{"", ".hidden", "trailing.", "bad name", "bad/name", "ok-profile_1"} {
+		got := validProfileName(name)
+		want := name == "ok-profile_1"
+		if got != want {
+			t.Fatalf("validProfileName(%q) = %v, want %v", name, got, want)
+		}
+	}
+}
+
 func TestInterceptRequestsContinue(t *testing.T) {
 	chrome := testChromePath(t)
 	manager := newSmokeManager(t, chrome)
