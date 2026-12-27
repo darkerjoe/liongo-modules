@@ -35,6 +35,13 @@ jobs:
       - name: Coverage summary
         working-directory: browser
         run: go tool cover -func=coverage.out | tail -1
+      - name: Coverage floor
+        working-directory: browser
+        run: |
+          total=$(go tool cover -func=coverage.out | awk '/^total:/ {gsub("%","",$3); print $3}')
+          echo "browser coverage: ${total}% (floor 70%, target 85%)"
+          if [ -z "$total" ]; then exit 1; fi
+          if awk "BEGIN {exit !($total < 70)}"; then exit 1; fi
       - name: Workflow race tests
         working-directory: browser
         run: go test -race ./workflow -count=1 -timeout 300s
@@ -78,6 +85,13 @@ jobs:
       - name: Coverage summary
         working-directory: identity
         run: go tool cover -func=coverage.out | tail -1
+      - name: Coverage floor
+        working-directory: identity
+        run: |
+          total=$(go tool cover -func=coverage.out | awk '/^total:/ {gsub("%","",$3); print $3}')
+          echo "identity coverage: ${total}% (floor 85%)"
+          if [ -z "$total" ]; then exit 1; fi
+          if awk "BEGIN {exit !($total < 85)}"; then exit 1; fi
       - name: Race tests
         working-directory: identity
         run: go test -race ./... -count=1 -timeout 300s
