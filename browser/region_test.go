@@ -168,6 +168,24 @@ func TestPageEvalError(t *testing.T) {
 	}
 }
 
+func TestManagerValidationErrors(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "missing-browser")
+	if _, err := NewManager(ManagerOptions{ExecutablePath: missing}); err == nil {
+		t.Fatal("NewManager accepted a missing executable")
+	}
+	if _, err := NewManager(ManagerOptions{ExecutablePath: t.TempDir()}); err == nil {
+		t.Fatal("NewManager accepted a directory as executable")
+	}
+	manager, err := NewManager(ManagerOptions{UserDataRoot: t.TempDir()})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer manager.Close()
+	if _, err := manager.startSession(context.Background(), "../bad"); !errors.Is(err, ErrInvalidProfile) {
+		t.Fatalf("startSession invalid profile = %v", err)
+	}
+}
+
 func TestValidProfileName(t *testing.T) {
 	for _, name := range []string{"", ".hidden", "trailing.", "bad name", "bad/name", "ok-profile_1"} {
 		got := validProfileName(name)
