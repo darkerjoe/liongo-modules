@@ -1,3 +1,14 @@
+// +----------------------------------------------------------------------
+// | darkerjoe [ TheNightGaveMeBlackEyes,ButIUseThemToSearchForLight ]
+// +----------------------------------------------------------------------
+// | Copyright (c) 2026 darkerjoe
+// +----------------------------------------------------------------------
+// | Licensed ( MIT )
+// +----------------------------------------------------------------------
+// | Author: darkerjoe <xujoehall@gmail.com> | <gzxuchao@163.com>
+// +----------------------------------------------------------------------
+// | Description: browser/workflow/workflow
+// +----------------------------------------------------------------------
 // Package workflow defines the Liongo browser Workflow SPI.
 //
 // Platform workflows are trusted Go code maintained as independent Go modules.

@@ -1,3 +1,14 @@
+// +----------------------------------------------------------------------
+// | darkerjoe [ TheNightGaveMeBlackEyes,ButIUseThemToSearchForLight ]
+// +----------------------------------------------------------------------
+// | Copyright (c) 2026 darkerjoe
+// +----------------------------------------------------------------------
+// | Licensed ( MIT )
+// +----------------------------------------------------------------------
+// | Author: darkerjoe <xujoehall@gmail.com> | <gzxuchao@163.com>
+// +----------------------------------------------------------------------
+// | Description: browser/reference/workflow
+// +----------------------------------------------------------------------
 // Package reference provides a small reference Workflow for the browser
 // Workflow SPI. It is an example implementation, not a platform publishing
 // workflow. It depends only on the workflow SPI and the standard library.
