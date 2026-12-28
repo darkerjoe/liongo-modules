@@ -42,9 +42,9 @@ jobs:
           echo "browser coverage: ${total}% (floor 85%)"
           if [ -z "$total" ]; then exit 1; fi
           if awk "BEGIN {exit !($total < 85)}"; then exit 1; fi
-      - name: Workflow race tests
+      - name: Race tests
         working-directory: browser
-        run: go test -race ./workflow -count=1 -timeout 300s
+        run: go test -race ./... -count=1 -timeout 600s
       - name: Install security scanners
         run: |
           go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
