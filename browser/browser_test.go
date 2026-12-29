@@ -458,8 +458,10 @@ func TestManagerRestartsCrashedSession(t *testing.T) {
 		t.Fatalf("first NewContext: %v", err)
 	}
 	firstSession := first.session
-	// Simulate a browser crash/lost connection.
-	_ = firstSession.browser.Close()
+	// Simulate a browser crash by killing the launcher process. Do not use
+	// browser.Close() here: it is an uncontexted CDP call and can block until
+	// the test's context deadline when the browser is already unresponsive.
+	firstSession.launcher.Kill()
 	_ = first.Close()
 
 	// Browser shutdown is asynchronous; wait until the manager can observe it.

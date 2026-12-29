@@ -235,6 +235,18 @@ func (s *browserSession) releasePage(page *rod.Page) {
 }
 
 func (s *browserSession) close() error {
+	return s.closeWithMode(false)
+}
+
+// closeForced skips the graceful CDP close and kills the launcher process tree.
+// Managers use it when a session is already known to be unhealthy; waiting for
+// a dead browser's graceful close can otherwise hold a persistent Profile while
+// the replacement session starts.
+func (s *browserSession) closeForced() error {
+	return s.closeWithMode(true)
+}
+
+func (s *browserSession) closeWithMode(force bool) error {
 	s.closeOnce.Do(func() {
 		s.mu.Lock()
 		s.closed = true
@@ -252,7 +264,7 @@ func (s *browserSession) close() error {
 				errs = append(errs, err)
 			}
 		}
-		if err := s.closeBrowser(); err != nil {
+		if err := s.closeBrowser(force); err != nil {
 			errs = append(errs, err)
 		}
 		if s.ephemeral {
@@ -265,19 +277,24 @@ func (s *browserSession) close() error {
 	return s.closeErr
 }
 
-func (s *browserSession) closeBrowser() error {
-	if s.browser == nil {
-		return nil
+func (s *browserSession) closeBrowser(force bool) error {
+	var errs []error
+	if s.browser != nil && !force {
+		closeCtx, cancel := context.WithTimeout(context.Background(), closeBrowserTimeout)
+		err := s.browser.Context(closeCtx).Close()
+		cancel()
+		if err != nil {
+			errs = append(errs, fmt.Errorf("browser: close browser: %w", err))
+		}
 	}
-	closeCtx, cancel := context.WithTimeout(context.Background(), closeBrowserTimeout)
-	defer cancel()
-
-	err := s.browser.Context(closeCtx).Close()
 	if s.launcher != nil {
 		// Cleanup waits for the browser process and removes its user data dir.
 		// For persistent profiles, clear the flag first so Cleanup only waits.
 		if !s.ephemeral {
 			s.launcher.UserDataDir("")
+		}
+		if force {
+			s.launcher.Kill()
 		}
 		done := make(chan struct{})
 		go func() {
@@ -288,11 +305,12 @@ func (s *browserSession) closeBrowser() error {
 		case <-done:
 		case <-time.After(closeBrowserTimeout):
 			s.launcher.Kill()
-			<-done
+			select {
+			case <-done:
+			case <-time.After(closeBrowserTimeout):
+				errs = append(errs, errors.New("browser: close browser: launcher cleanup timed out"))
+			}
 		}
 	}
-	if err != nil {
-		return fmt.Errorf("browser: close browser: %w", err)
-	}
-	return nil
+	return errors.Join(errs...)
 }

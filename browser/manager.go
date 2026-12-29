@@ -306,7 +306,7 @@ func (m *Manager) removeSession(s *browserSession) {
 	}
 	delete(m.allSessions, s)
 	m.sessionsMu.Unlock()
-	_ = s.close()
+	_ = s.closeForced()
 }
 
 func (m *Manager) acquireSession(ctx context.Context, profile string) (*browserSession, error) {
@@ -338,7 +338,7 @@ func (m *Manager) acquireSession(ctx context.Context, profile string) (*browserS
 				delete(m.sessions, profile)
 				delete(m.allSessions, s)
 				m.sessionsMu.Unlock()
-				_ = s.close()
+				_ = s.closeForced()
 				continue
 			}
 			s, err := m.startSession(ctx, profile)
