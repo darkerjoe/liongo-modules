@@ -10,8 +10,8 @@ identity/          身份、密码哈希、OAuth 最小认证
 完整文档位于团队文档中心，按项目独立维护：
 
 ```text
-browser 文档：  C:\doc-workspace\browser\README.md
-identity 文档： C:\doc-workspace\identity\README.md
+browser 文档：  C:\doc-workspace\liongo-modules\browser\README.md
+identity 文档： C:\doc-workspace\liongo-modules\identity\README.md
 仓库级文档：    C:\doc-workspace\liongo-modules\README.md
 ```
 
@@ -27,10 +27,10 @@ browser/reference/ 参考 Workflow
 ## 文档入口
 
 ```text
-browser：  C:\doc-workspace\browser\ARCHITECTURE.md
-           C:\doc-workspace\browser\api\README.md（见项目 README）
-           C:\doc-workspace\browser\docs\
-identity： C:\doc-workspace\identity\README.md
+browser：  C:\doc-workspace\liongo-modules\browser\ARCHITECTURE.md
+           C:\doc-workspace\liongo-modules\browser\api\README.md（见项目 README）
+           C:\doc-workspace\liongo-modules\browser\docs\
+identity： C:\doc-workspace\liongo-modules\identity\README.md
 仓库级：   C:\doc-workspace\liongo-modules\ARCHITECTURE.md
            C:\doc-workspace\liongo-modules\docs\release-and-ci.md
 ```
