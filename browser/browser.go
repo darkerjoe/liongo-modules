@@ -12,8 +12,8 @@
 // Package browser provides the generic Liongo browser runtime and Workflow SPI.
 //
 // It intentionally contains no platform publishing workflows. The public API
-// is frozen by ADR-0006 and design/browser-api.md; the T-004 implementation
-// used chromedp, and the Rod runtime replaces it as the internal driver.
+// is documented by the browser project documentation (api/browser.md and
+// api/workflow-spi.md); ADR-0006 and ADR-0007 record the module boundary.
 package browser
 
 import (
@@ -22,14 +22,19 @@ import (
 )
 
 var (
-	ErrClosed         = errors.New("browser: closed")
-	ErrInvalidInput   = errors.New("browser: invalid input")
+	// ErrClosed reports that a Manager, Worker, Context, Page, or AccountManager is closed.
+	ErrClosed = errors.New("browser: closed")
+	// ErrInvalidInput reports invalid caller input such as an empty URL or selector.
+	ErrInvalidInput = errors.New("browser: invalid input")
+	// ErrInvalidProfile reports a Profile name that is not a single safe path segment.
 	ErrInvalidProfile = errors.New("browser: invalid profile")
 	// ErrProfileInUse is retained for compatibility. Persistent Profile
 	// sessions are shared by the Manager; new code should not depend on it.
-	ErrProfileInUse    = errors.New("browser: profile in use")
+	ErrProfileInUse = errors.New("browser: profile in use")
+	// ErrAccountNotFound reports that an account ID is not registered.
 	ErrAccountNotFound = errors.New("browser: account not found")
-	ErrAccountExists   = errors.New("browser: account already exists")
+	// ErrAccountExists reports a duplicate account ID or Profile assignment.
+	ErrAccountExists = errors.New("browser: account already exists")
 )
 
 const (

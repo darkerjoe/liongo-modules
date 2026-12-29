@@ -84,7 +84,8 @@ type Workflow interface {
 }
 
 // Result is the outcome of one Run. The handling of a non-nil error returned
-// by Run is described in design/workflow-spi.md.
+// by Run is described in the browser project Workflow SPI documentation
+// (api/workflow-spi.md).
 type Result struct {
 	Status     Status
 	Output     json.RawMessage // optional; must be valid JSON when non-empty

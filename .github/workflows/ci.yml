@@ -23,6 +23,34 @@ jobs:
       - name: Format check
         working-directory: browser
         run: test -z "$(gofmt -l .)"
+      - name: Dependency boundary check
+        working-directory: browser
+        run: |
+          imports=$(go list -f '{{range .Imports}}{{println .}}{{end}}' ./...)
+          forbidden=$(printf '%s\n' "$imports" | grep -E '^github\.com/darkerjoe/liongo($|/)|^github\.com/darkerjoe/liongo-modules/identity($|/)' || true)
+          if [ -n "$forbidden" ]; then
+            echo "browser must not import framework or identity:"
+            echo "$forbidden"
+            exit 1
+          fi
+          nonstd=$(go list -deps -f '{{if not .Standard}}{{.ImportPath}}{{end}}' ./workflow | grep -v '^$' | grep -v '^github\.com/darkerjoe/liongo-modules/browser/workflow$' || true)
+          if [ -n "$nonstd" ]; then
+            echo "browser/workflow must be stdlib-only:"
+            echo "$nonstd"
+            exit 1
+          fi
+      - name: File header check
+        run: |
+          missing=$(git ls-files '*.go' | grep '^browser/' | while read -r f; do
+            if ! head -n 14 "$f" | grep -q 'Copyright (c) 2026 darkerjoe'; then
+              echo "$f"
+            fi
+          done)
+          if [ -n "$missing" ]; then
+            echo "missing standard header:"
+            echo "$missing"
+            exit 1
+          fi
       - name: Build
         working-directory: browser
         run: go build ./...
@@ -71,6 +99,28 @@ jobs:
       - name: Format check
         working-directory: identity
         run: test -z "$(gofmt -l .)"
+      - name: Dependency boundary check
+        working-directory: identity
+        run: |
+          imports=$(go list -f '{{range .Imports}}{{println .}}{{end}}' ./...)
+          forbidden=$(printf '%s\n' "$imports" | grep -E '^github\.com/darkerjoe/liongo$|^github\.com/darkerjoe/liongo/internal/|^github\.com/darkerjoe/liongo-modules/browser($|/)' || true)
+          if [ -n "$forbidden" ]; then
+            echo "identity dependency boundary violated (only public framework packages such as core are allowed):"
+            echo "$forbidden"
+            exit 1
+          fi
+      - name: File header check
+        run: |
+          missing=$(git ls-files '*.go' | grep '^identity/' | while read -r f; do
+            if ! head -n 14 "$f" | grep -q 'Copyright (c) 2026 darkerjoe'; then
+              echo "$f"
+            fi
+          done)
+          if [ -n "$missing" ]; then
+            echo "missing standard header:"
+            echo "$missing"
+            exit 1
+          fi
       - name: Build
         working-directory: identity
         run: |

@@ -2,7 +2,11 @@
 
 ## Unreleased
 
-- 文档迁入团队文档中心 `C:\doc-workspace\liongo-modules`
+- 文档按项目拆分：browser → `C:\doc-workspace\browser`，identity → `C:\doc-workspace\identity`，平台 Workflow 文档归入 `C:\doc-workspace\liongo-workflows`
+- browser / identity 模块目录补充 README 与 LICENSE
+- CI 增加模块依赖方向检查与 Go 文件头检查
+- 清理 browser 包注释中的旧设计文档引用
+- 文档迁入团队文档中心 `C:\doc-workspace\liongo-modules`（历史）
 - `identity` 框架依赖对齐调整（未发布）
 
 ## identity/v0.1.3 - 2026-12-29
